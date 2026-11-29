@@ -103,14 +103,19 @@ for) are printed when they arise, repeated in `RUN_SUMMARY.txt` and stored in `r
 | DIV2K validation HR (100 images, about 450 MB) | `data.vision.ee.ethz.ch/cvl/DIV2K/DIV2K_valid_HR.zip` | yes, with fallback |
 | Set5, Set14, BSD100, Urban100 (HR) | Hugging Face `eugenesiow/<set>`; fallback: GitHub `jbhuang0604/SelfExSR` (x4 HR crops) | no |
 | PIRM 2018 image sets | Dropbox archive linked from GitHub `roimehrez/PIRM2018` | no |
-| PIRM 2018 baseline outputs (EDSR, EnhanceNet, CX) | `pirm2018.org`, linked from `pirm.github.io` | no |
+| PIRM 2018 baseline outputs (EDSR, EnhanceNet, CX) | `pirm2018.org`, linked from `pirm.github.io`; the link has answered 404 since the domain became another site (no copy in the Internet Archive), so this item is normally skipped | no |
 | ESRGAN outputs | one sample image in GitHub `xinntao/ESRGAN`; the complete result sets are in a Google Drive folder, fetched with `gdown` | no |
 
 Every optional item that cannot be fetched is skipped and listed with its reason in
 `data_status.tsv`. The Google Drive folder needs the `gdown` package, which `run_all.sh`
 installs; `gdown` refuses folders with more than 50 files, in which case the folder is
 skipped and can be unpacked by hand into `data/sr/<set>/ESRGAN/`. Archives found inside the
-downloaded folder are unpacked.
+downloaded folder are unpacked. The folder holds `<Method>/<Set>_<Method>.zip`; each is placed
+in `data/sr/<set>/<Method>/` under the set names used here (BSDS100 -> BSD100, PIRM_val ->
+pirm_validation_original, PIRM_test -> pirm_test_original). On 2026-11-29 that gave ESRGAN on
+all seven sets, EnhanceNet on all but DIV2K, SRGAN on Set5, Set14 and BSD100, and CX on the
+PIRM test set; EnhanceNet and CX on the PIRM sets stand in for the missing PIRM baselines. Left
+out: `LR` (the low-resolution inputs, not outputs) and OST300 and DIV2K test (no HR images).
 
 Layout: `data/hr/<set>/` holds originals, `data/sr/<set>/<method>/` holds the images that are
 scored. Results of other super-resolution methods can be added by hand as

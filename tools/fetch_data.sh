@@ -145,7 +145,15 @@ fetch_tree() {  # fetch_tree ITEM URL FILE KIND PREFIX [SKIP_DIRS_REGEX]
   local marker="$DATA/.done_$item"
   if [ -e "$marker" ]; then note "$item" present "already unpacked"; return; fi
   if [ "$OFFLINE" = 1 ]; then note "$item" skipped "offline mode"; return; fi
-  if ! download "$url" "$DL/$file" 3600; then rm -f "$DL/$file.part"; note "$item" skipped "download failed: $url"; return; fi
+  if ! download "$url" "$DL/$file" 3600; then
+    rm -f "$DL/$file.part"
+    if [ "$item" = pirm_baselines ]; then
+      note "$item" skipped "download failed: $url (the link has answered 404 since pirm2018.org became another site; EnhanceNet and CX outputs on the PIRM sets come with esrgan_results)"
+    else
+      note "$item" skipped "download failed: $url"
+    fi
+    return
+  fi
   local args=(collect --src "$DATA/extracted/$item" --data "$DATA" --kind "$kind" --prefix "$prefix")
   [ -n "$skip" ] && args+=(--skip-dirs "$skip")
   if "${MAKE_INPUTS[@]}" extract "$DL/$file" "$DATA/extracted/$item" --images-only >/dev/null &&
@@ -156,6 +164,32 @@ fetch_tree() {  # fetch_tree ITEM URL FILE KIND PREFIX [SKIP_DIRS_REGEX]
     rm -f "$DL/$file"
     note "$item" skipped "the downloaded file is not a usable archive: $url"
   fi
+}
+
+# place the published ESRGAN-folder results: SRC/<Method>/<Set>_<Method>_unpacked/... holds
+# the outputs of one method on one set; they go to sr/<set>/<Method>/ under the set names used
+# here. LR holds the low-resolution inputs, not outputs; OST300 and DIV2K_test have no HR
+# images in this layout. Both are left out. Prints one line per placed directory.
+place_published() {
+  local src=$1 d method base set n f
+  for d in "$src"/*/*_unpacked; do
+    [ -d "$d" ] || continue
+    method=$(basename "$(dirname "$d")"); base=$(basename "$d" _unpacked); set=${base%_"$method"}
+    [ "$method" = LR ] && continue
+    case "$(printf '%s' "$set" | tr '[:upper:]' '[:lower:]')" in
+      set5) set=Set5 ;; set14) set=Set14 ;; bsds100|bsd100) set=BSD100 ;; urban100) set=Urban100 ;;
+      div2k_val) set=div2k_val ;; pirm_val) set=pirm_validation_original ;; pirm_test) set=pirm_test_original ;;
+      *) echo "left out: $base (no HR images of this set)"; continue ;;
+    esac
+    mkdir -p "$DATA/sr/$set/$method"
+    n=0
+    while IFS= read -r -d '' f; do
+      cp -n "$f" "$DATA/sr/$set/$method/" || return 1
+      n=$((n + 1))
+    done < <(find "$d" -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.bmp' \) ! -name '.*' -print0)
+    [ "$n" -gt 0 ] || { echo "no images in $d" >&2; return 1; }
+    echo "placed $n image(s): sr/$set/$method"
+  done
 }
 
 # unpack every archive below DIR next to itself (image members only); used for downloaded
@@ -176,7 +210,10 @@ if [ "$OPTIONAL" = 1 ]; then
 
   # PIRM 2018: self-validation, validation and test images (low-resolution folders are ignored)
   fetch_tree pirm_dataset "https://www.dropbox.com/s/9xofxxsn6nwum2p/PIRM_dataset.zip?dl=1" PIRM_dataset.zip hr pirm '(4x|down|lr|low)'
-  # PIRM 2018 baseline outputs (EDSR, EnhanceNet, CX) on the test set
+  # PIRM 2018 baseline outputs (EDSR, EnhanceNet, CX) on the test set. The link on
+  # pirm.github.io answers 404 since pirm2018.org became another site (checked 2026-11-29; no
+  # copy in the Internet Archive). EnhanceNet and CX outputs on the PIRM sets also come with
+  # the ESRGAN results below.
   fetch_tree pirm_baselines "https://pirm2018.org/files/PIRM_baseline_results.zip" PIRM_baseline_results.zip sr pirm_test
 
   # ESRGAN: the one output image kept in the official repository
@@ -193,17 +230,21 @@ if [ "$OPTIONAL" = 1 ]; then
   fi
   # ESRGAN: complete published results (Google Drive folder linked from the ESRGAN README)
   gdrive="https://drive.google.com/drive/folders/1iaM-c6EgT1FNoJAOKmDrK7YhEhtlKcLx"
-  if [ -e "$DATA/.done_esrgan_results" ]; then
-    note esrgan_results present "already unpacked"
+  # an earlier version of this script put these results under sr/esrgan_published/; remove that
+  if [ -d "$DATA/sr/esrgan_published" ]; then rm -rf "$DATA/sr/esrgan_published" "$DATA/.done_esrgan_results"; fi
+  if [ -e "$DATA/.done_esrgan_results_v2" ]; then
+    note esrgan_results present "already placed"
   elif [ "$OFFLINE" = 1 ]; then
     note esrgan_results skipped "offline mode"
   elif ! "$PY" -c 'import gdown' >/dev/null 2>&1; then
     note esrgan_results skipped "Google Drive only; needs the gdown package (pip install gdown), or unpack the folder $gdrive into data/sr/<set>/ESRGAN/ by hand"
-  elif timeout 3600 "$PY" -m gdown --folder "$gdrive" -O "$DATA/extracted/esrgan_results" --quiet &&
+  elif { [ -d "$DATA/extracted/esrgan_results/ESRGAN" ] ||  # downloaded by an earlier run
+         timeout 3600 "$PY" -m gdown --folder "$gdrive" -O "$DATA/extracted/esrgan_results" --quiet; } &&
        unpack_archives "$DATA/extracted/esrgan_results" &&
-       "${MAKE_INPUTS[@]}" collect --src "$DATA/extracted/esrgan_results" --data "$DATA" --kind sr --prefix esrgan_published; then
-    touch "$DATA/.done_esrgan_results"
-    note esrgan_results ok "from $gdrive"
+       placed=$(place_published "$DATA/extracted/esrgan_results") && [ -n "$placed" ]; then
+    echo "$placed"
+    touch "$DATA/.done_esrgan_results_v2"
+    note esrgan_results ok "$(grep -c '^placed' <<< "$placed") set/method folder(s) in sr/<set>/<method>/ from $gdrive"
   else
     note esrgan_results skipped "gdown could not fetch $gdrive (not reachable, or more files than gdown lists); unpack it by hand into data/sr/<set>/ESRGAN/"
   fi
