@@ -191,7 +191,7 @@ EOF
   local name="pi-results-$HOST-$STAMP" archive
   archive="$(dirname "$RES")/$name.tar.gz"
   {
-    echo "Run summary for $MACHINE_ID ($(date))"
+    echo "Run summary for $MACHINE_ID ($(LC_ALL=C date))"
     echo "options: ${ARGS:-(none)}"
     [ "$QUICK" = 1 ] && echo "QUICK RUN: smoke-test settings; not measurements to report."
     case "$CHECK_STATUS" in failed*) echo "*** ACCURACY CHECK FAILED: see logs/03_check.log ***" ;; esac
@@ -252,6 +252,13 @@ if ! printf '#include <omp.h>\n#include <optional>\nint main(){std::optional<int
 fi
 rm -f "$RES/.omp_test"
 
+# the CUDA toolkit is often installed without being on PATH (for example /usr/local/cuda/bin)
+if ! command -v nvcc >/dev/null 2>&1; then
+  for d in "${CUDA_HOME:-}" "${CUDA_PATH:-}" /usr/local/cuda; do
+    if [ -n "$d" ] && [ -x "$d/bin/nvcc" ]; then export PATH="$PATH:$d/bin"; break; fi
+  done
+fi
+
 PKGS="numpy scipy pillow matplotlib"
 have_pkgs() { "$1" -c 'import numpy, scipy, PIL, matplotlib' >/dev/null 2>&1; }
 PY=""
@@ -303,6 +310,11 @@ M="$RES/machine"
     nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader > "$M/gpu.txt" 2>/dev/null || true
   else echo "no NVIDIA GPU detected" > "$M/nvidia-smi.txt"; fi
   if command -v nvcc >/dev/null 2>&1; then nvcc --version > "$M/nvcc.txt" 2>&1; else echo "nvcc not found" > "$M/nvcc.txt"; fi
+  # frequency boost and governor: absolute times are comparable across machines only with these
+  { for f in /sys/devices/system/cpu/cpufreq/boost /sys/devices/system/cpu/intel_pstate/no_turbo \
+             /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; do
+      [ -r "$f" ] && echo "$f: $(cat "$f")"
+    done; echo "(files that are not readable here are left out)"; } > "$M/cpufreq.txt" 2>&1
   {
     echo "Threads are set with --threads on the command line of every run."
     if [ "$NO_PIN" = 1 ]; then echo "Pinning: none (--no-pin)"
@@ -389,7 +401,8 @@ fi
 # The measurements are meant to read their images from a local disk.
 fs_type() {
   local t=""
-  t=$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null | head -n 1) || true
+  # an automounted path lists the autofs trigger first and the real file system last
+  t=$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null | tail -n 1) || true
   [ -n "$t" ] || t=$(df -PT "$1" 2>/dev/null | awk 'NR == 2 { print $2 }') || true
   [ -n "$t" ] || t=$(stat -f -c %T "$1" 2>/dev/null) || true
   printf '%s' "${t:-unknown}"
@@ -465,6 +478,17 @@ fi
 if selected E8; then
   # (i) CUDA extension, when it is part of the checkout and a GPU toolchain exists
   CUDA_OK=0
+  # other processes on the GPU make the E8 times unusable: record them before and after E8
+  gpu_busy() {  # gpu_busy FILE: writes GPU use and compute processes; returns 0 if the GPU is in use
+    command -v nvidia-smi >/dev/null 2>&1 || return 1
+    { date; nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used --format=csv,noheader
+      nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader; } > "$1" 2>&1 || return 1
+    nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | awk '$1 > 5 { busy = 1 } END { exit !busy }' ||
+      [ -n "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)" ]
+  }
+  if gpu_busy "$M/gpu_before_e8.txt"; then
+    warn "the GPU was in use by other processes when E8 started (machine/gpu_before_e8.txt); its CUDA and pyiqa times are not usable"
+  fi
   cuda_args=("$RES/cuda" --manifest "$(manifest)")
   if [ "$QUICK" = 1 ]; then cuda_args+=(--images 1 --launches 1 --reps 1)
   else
@@ -486,8 +510,14 @@ if selected E8; then
   if [ "$NO_PYIQA" = 1 ]; then mark E8-pyiqa skipped "--no-pyiqa"
   elif [ "$WITH_PYIQA" = 0 ] && [ "$CUDA_OK" = 0 ]; then mark E8-pyiqa skipped "runs after a successful CUDA stage; force it with --with-pyiqa"
   elif [ "$PYENV" != ".venv" ]; then mark E8-pyiqa skipped "needs the .venv environment"
-  elif ! { "$PY" -c 'import pyiqa' 2>/dev/null || "$PY" -m pip install --disable-pip-version-check -q pyiqa; } > "$LOGS/08_pyiqa.log" 2>&1; then
-    mark E8-pyiqa failed "pyiqa could not be installed, see logs/08_pyiqa.log"
+  elif ! { "$PY" -c 'import pyiqa' 2>/dev/null || "$PY" -m pip install --disable-pip-version-check -q pyiqa
+            # pyiqa pulls in opencv-python, whose cv2 needs libGL.so.1, which container images often
+            # lack; the headless build has the same functions without it
+            "$PY" -c 'import cv2' 2>/dev/null || { echo "cv2 cannot be imported: switching to opencv-python-headless"
+              "$PY" -m pip uninstall -y -q opencv-python
+              "$PY" -m pip install --disable-pip-version-check -q --no-deps opencv-python-headless; }
+            "$PY" -c 'import pyiqa'; } > "$LOGS/08_pyiqa.log" 2>&1; then
+    mark E8-pyiqa failed "pyiqa could not be installed or imported, see logs/08_pyiqa.log"
   else
     pyiqa_rc=0
     "$PY" tools/pyiqa_compare.py "${pyiqa_args[@]}" >> "$LOGS/08_pyiqa.log" 2>&1 || pyiqa_rc=$?
@@ -496,6 +526,10 @@ if selected E8; then
       3) mark E8-pyiqa skipped "torch cannot use a GPU here; --with-pyiqa times pyiqa on the CPU" ;;
       *) mark E8-pyiqa failed "see logs/08_pyiqa.log" ;;
     esac
+  fi
+
+  if gpu_busy "$M/gpu_after_e8.txt" && [ -f "$M/gpu_before_e8.txt" ]; then
+    warn "the GPU was in use by other processes when E8 ended (machine/gpu_after_e8.txt); check the CUDA and pyiqa times"
   fi
 
   # (iii) hardware counters

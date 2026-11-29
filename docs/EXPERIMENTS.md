@@ -229,7 +229,8 @@ threads (Set5, Set14) cannot keep every worker busy; its numbers show that.
 fetched or added by hand, for each set.
 
 **E8, CUDA extension.** `cuda/run_experiments.sh`, when a `cuda/` directory, `nvcc` and a GPU
-exist: the first 3 images of the manifest at both sizes, for all CPU threads and for one,
+exist (`nvcc` is also looked for in `$CUDA_HOME/bin`, `$CUDA_PATH/bin` and
+`/usr/local/cuda/bin`, where rented images often keep it off `PATH`): the first 3 images of the manifest at both sizes, for all CPU threads and for one,
 3 launches of 5 evaluations each. Each report holds the time of every stage (CPU stages,
 upload, each kernel group, download), the end-to-end time, and the time of the same two
 modules on the CPU with the same number of threads. The end-to-end time of the OpenMP
@@ -241,7 +242,11 @@ then 3 timed calls with `torch.cuda.synchronize()` around the timed region. A ti
 `metric(path)`: decoding, transfer to the device and the score. `--with-pyiqa` runs the
 comparison without the CUDA extension as well and adds a timing on the CPU; `--no-pyiqa`
 turns it off. Installing pyiqa pulls in PyTorch (a download of a few GB); it goes into
-`.venv` only. pyiqa uses its own MATLAB-compatible resizing and colour conversion, so its PI
+`.venv` only. pyiqa also pulls in `opencv-python`, whose `cv2` needs `libGL.so.1`; container
+images often lack it, and then `opencv-python-headless` is installed in its place.
+Other processes on the GPU make these times unusable: `nvidia-smi` is recorded before and after
+E8 (`machine/gpu_before_e8.txt`, `gpu_after_e8.txt`), and a warning is written when the GPU is
+busy (utilization above 5% or any compute process). pyiqa uses its own MATLAB-compatible resizing and colour conversion, so its PI
 is close to, not identical with, the value of `pi_eval`.
 
 **Official-code reference on dataset images** (`--with-reference [N]`, off by default).
@@ -324,6 +329,7 @@ results/run-<hostname>/            (in the archive: pi-results-<hostname>-<date>
   experiment_status.json           status of E1 to E7, list of failed runs
   data_status.tsv, manifest*.json  what data was available and where it came from
   machine/                         lscpu, memory, kernel, compiler, git, virtualization, GPU,
+                                   frequency boost and governor (cpufreq.txt),
                                    OpenMP environment, file systems
   logs/                            one log per stage (03_check.log is the accuracy check)
   raw/E1 ... raw/E7/               <name>.report, <name>.meta.json, <name>.log per launch; E5: <name>.trace
