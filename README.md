@@ -69,7 +69,24 @@ bash run_all.sh            # environment, data, build, checks, all experiments, 
 bash run_all.sh --quick    # smoke test of a few minutes
 ```
 
-See [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) for the experiments, the result files and how to regenerate the figures. `tools/profile.sh` profiles the sequential versions with `time`, `gprof` and `perf`; `--faithful` repeats the redundant work of the official code so that algorithmic gains can be measured apart from parallel speedup.
+The full campaign takes several hours (forecast: 6 to 10 on a workstation with about 20 threads) and should run on an otherwise idle machine; it prints a forecast for the machine before it starts measuring, and it can be interrupted and run again, because finished measurements are kept. What it measures:
+
+- **Scaling** of the three versions from one thread to all cores, on ten super-resolution outputs (x4 bicubic of DIV2K validation images) at two sizes, 1080x800 crops and complete 2K images, reported per image and as median with range across images.
+- **Throughput** over complete test sets (DIV2K validation, PIRM, Set5, Set14, BSD100, Urban100) for the image-level strategies, with peak memory, and their scaling from one thread to all cores.
+- **Cost breakdown, ablations, load balance, task traces**, and the Perceptual Index of every image set and method.
+- Every configuration is **launched several times** as separate processes, with several evaluations inside each launch.
+
+| Option | Effect |
+|---|---|
+| `--scaling-images N` | images used for the scaling experiments, each at both sizes (default 10) |
+| `--reps N`, `--launches N`, `--e2-launches N` | evaluations per launch (5), launches per configuration (3; 2 for the scaling experiment) |
+| `--e6-images N`, `--e6-reps N` | cap on the images per set in the throughput experiment (default: complete sets), and its launches (3) |
+| `--threads-max N`, `--only E2,E3` | thread cap; subset of the experiments |
+| `--offline`, `--skip-optional-data`, `--data-dir DIR` | no downloads; DIV2K only; keep the data on a local disk |
+| `--no-pyiqa`, `--with-pyiqa` | the pyiqa comparison runs on the GPU after the CUDA extension was measured; turn it off, or force it and add the CPU |
+| `--with-reference [N]` | compare with the official code under GNU Octave on N images of Set5, Set14 and BSD100 |
+
+`bash run_all.sh --help` lists every option. See [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) for the design, the result files, what the campaign does not cover, and how to regenerate the figures. `tools/profile.sh` profiles the sequential versions with `time`, `gprof` and `perf`; `--faithful` repeats the redundant work of the official code so that algorithmic gains can be measured apart from parallel speedup.
 
 ## Credits
 

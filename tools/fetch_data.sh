@@ -5,6 +5,9 @@
 #   bash tools/fetch_data.sh [options]
 #
 #   --div2k-subset N   keep only the first N DIV2K validation images (default: all 100)
+#   --scaling-images N number of images used as fixed inputs of the scaling experiments
+#                      (default 10; the first N x4 bicubic outputs of DIV2K, each as a
+#                      1080x800 centre crop and as the complete image)
 #   --skip-optional    only DIV2K; no benchmark sets, PIRM sets or published results
 #   --offline          no downloads at all; use what is already in data/ and the bundled
 #                      test images (the pipeline still completes)
@@ -18,7 +21,8 @@
 #                                   Urban100, pirm_*, bundled
 #   data/sr/<set>/<method>/         images to score; bicubic_x4 is generated here by
 #                                   tools/make_inputs.py, other methods are published results
-#   data/inputs/                    the two fixed inputs of the scaling experiments
+#   data/inputs/                    the fixed inputs of the scaling experiments and their
+#                                   manifests (manifest.json, manifest_quick.json)
 #   data/fetch_status.tsv           one line per item: name, status, detail
 #
 # Sources (required: DIV2K; every other item is optional and skipped with a logged reason)
@@ -28,18 +32,21 @@
 #   PIRM 2018 sets        Dropbox archive linked from https://github.com/roimehrez/PIRM2018
 #   PIRM 2018 baselines   https://pirm2018.org/files/PIRM_baseline_results.zip (linked from https://pirm.github.io)
 #   ESRGAN                sample output stored in https://github.com/xinntao/ESRGAN; the complete
-#                         result sets are only on Google Drive and are fetched when `gdown` is installed
+#                         result sets are only on Google Drive and are fetched with the `gdown`
+#                         package (run_all.sh installs it; by hand: pip install gdown)
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA="$ROOT/data"
 PY=python3
 SUBSET=0
+SCALING=10
 OPTIONAL=1
 OFFLINE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --div2k-subset) SUBSET=${2:?--div2k-subset needs a number}; shift 2 ;;
+    --scaling-images) SCALING=${2:?--scaling-images needs a number}; shift 2 ;;
     --skip-optional) OPTIONAL=0; shift ;;
     --offline) OFFLINE=1; shift ;;
     --data) DATA=${2:?}; shift 2 ;;
@@ -49,6 +56,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$SUBSET" in ''|*[!0-9]*) echo "fetch_data.sh: --div2k-subset needs a non-negative integer" >&2; exit 1 ;; esac
+case "$SCALING" in ''|*[!0-9]*|0) echo "fetch_data.sh: --scaling-images needs a positive integer" >&2; exit 1 ;; esac
 
 DL="$DATA/downloads"
 mkdir -p "$DL" "$DATA/hr" "$DATA/sr" "$DATA/inputs"
@@ -137,7 +145,15 @@ fetch_tree() {  # fetch_tree ITEM URL FILE KIND PREFIX [SKIP_DIRS_REGEX]
   local marker="$DATA/.done_$item"
   if [ -e "$marker" ]; then note "$item" present "already unpacked"; return; fi
   if [ "$OFFLINE" = 1 ]; then note "$item" skipped "offline mode"; return; fi
-  if ! download "$url" "$DL/$file" 3600; then rm -f "$DL/$file.part"; note "$item" skipped "download failed: $url"; return; fi
+  if ! download "$url" "$DL/$file" 3600; then
+    rm -f "$DL/$file.part"
+    if [ "$item" = pirm_baselines ]; then
+      note "$item" skipped "download failed: $url (the link has answered 404 since pirm2018.org became another site; EnhanceNet and CX outputs on the PIRM sets come with esrgan_results)"
+    else
+      note "$item" skipped "download failed: $url"
+    fi
+    return
+  fi
   local args=(collect --src "$DATA/extracted/$item" --data "$DATA" --kind "$kind" --prefix "$prefix")
   [ -n "$skip" ] && args+=(--skip-dirs "$skip")
   if "${MAKE_INPUTS[@]}" extract "$DL/$file" "$DATA/extracted/$item" --images-only >/dev/null &&
@@ -150,6 +166,42 @@ fetch_tree() {  # fetch_tree ITEM URL FILE KIND PREFIX [SKIP_DIRS_REGEX]
   fi
 }
 
+# place the published ESRGAN-folder results: SRC/<Method>/<Set>_<Method>_unpacked/... holds
+# the outputs of one method on one set; they go to sr/<set>/<Method>/ under the set names used
+# here. LR holds the low-resolution inputs, not outputs; OST300 and DIV2K_test have no HR
+# images in this layout. Both are left out. Prints one line per placed directory.
+place_published() {
+  local src=$1 d method base set n f
+  for d in "$src"/*/*_unpacked; do
+    [ -d "$d" ] || continue
+    method=$(basename "$(dirname "$d")"); base=$(basename "$d" _unpacked); set=${base%_"$method"}
+    [ "$method" = LR ] && continue
+    case "$(printf '%s' "$set" | tr '[:upper:]' '[:lower:]')" in
+      set5) set=Set5 ;; set14) set=Set14 ;; bsds100|bsd100) set=BSD100 ;; urban100) set=Urban100 ;;
+      div2k_val) set=div2k_val ;; pirm_val) set=pirm_validation_original ;; pirm_test) set=pirm_test_original ;;
+      *) echo "left out: $base (no HR images of this set)"; continue ;;
+    esac
+    mkdir -p "$DATA/sr/$set/$method"
+    n=0
+    while IFS= read -r -d '' f; do
+      cp -n "$f" "$DATA/sr/$set/$method/" || return 1
+      n=$((n + 1))
+    done < <(find "$d" -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.bmp' \) ! -name '.*' -print0)
+    [ "$n" -gt 0 ] || { echo "no images in $d" >&2; return 1; }
+    echo "placed $n image(s): sr/$set/$method"
+  done
+}
+
+# unpack every archive below DIR next to itself (image members only); used for downloaded
+# folders that may hold either images or archives of images
+unpack_archives() {
+  local dir=$1 f
+  while IFS= read -r f; do
+    "${MAKE_INPUTS[@]}" extract "$f" "${f%.*}_unpacked" --images-only --expect 0 >/dev/null || return 1
+  done < <(find "$dir" -type f \( -iname '*.zip' -o -iname '*.tar' -o -iname '*.tar.gz' -o -iname '*.tgz' \) 2>/dev/null | sort)
+  return 0
+}
+
 if [ "$OPTIONAL" = 1 ]; then
   fetch_benchmark Set5 5
   fetch_benchmark Set14 14
@@ -158,7 +210,10 @@ if [ "$OPTIONAL" = 1 ]; then
 
   # PIRM 2018: self-validation, validation and test images (low-resolution folders are ignored)
   fetch_tree pirm_dataset "https://www.dropbox.com/s/9xofxxsn6nwum2p/PIRM_dataset.zip?dl=1" PIRM_dataset.zip hr pirm '(4x|down|lr|low)'
-  # PIRM 2018 baseline outputs (EDSR, EnhanceNet, CX) on the test set
+  # PIRM 2018 baseline outputs (EDSR, EnhanceNet, CX) on the test set. The link on
+  # pirm.github.io answers 404 since pirm2018.org became another site (checked 2026-11-29; no
+  # copy in the Internet Archive). EnhanceNet and CX outputs on the PIRM sets also come with
+  # the ESRGAN results below.
   fetch_tree pirm_baselines "https://pirm2018.org/files/PIRM_baseline_results.zip" PIRM_baseline_results.zip sr pirm_test
 
   # ESRGAN: the one output image kept in the official repository
@@ -175,18 +230,23 @@ if [ "$OPTIONAL" = 1 ]; then
   fi
   # ESRGAN: complete published results (Google Drive folder linked from the ESRGAN README)
   gdrive="https://drive.google.com/drive/folders/1iaM-c6EgT1FNoJAOKmDrK7YhEhtlKcLx"
-  if [ -e "$DATA/.done_esrgan_results" ]; then
-    note esrgan_results present "already unpacked"
+  # an earlier version of this script put these results under sr/esrgan_published/; remove that
+  if [ -d "$DATA/sr/esrgan_published" ]; then rm -rf "$DATA/sr/esrgan_published" "$DATA/.done_esrgan_results"; fi
+  if [ -e "$DATA/.done_esrgan_results_v2" ]; then
+    note esrgan_results present "already placed"
   elif [ "$OFFLINE" = 1 ]; then
     note esrgan_results skipped "offline mode"
   elif ! "$PY" -c 'import gdown' >/dev/null 2>&1; then
-    note esrgan_results skipped "Google Drive only; install gdown (pip install gdown) or unpack the folder $gdrive into data/sr/<set>/ESRGAN/ by hand"
-  elif timeout 3600 "$PY" -m gdown --folder "$gdrive" -O "$DATA/extracted/esrgan_results" --quiet &&
-       "${MAKE_INPUTS[@]}" collect --src "$DATA/extracted/esrgan_results" --data "$DATA" --kind sr --prefix esrgan_published; then
-    touch "$DATA/.done_esrgan_results"
-    note esrgan_results ok "from $gdrive"
+    note esrgan_results skipped "Google Drive only; needs the gdown package (pip install gdown), or unpack the folder $gdrive into data/sr/<set>/ESRGAN/ by hand"
+  elif { [ -d "$DATA/extracted/esrgan_results/ESRGAN" ] ||  # downloaded by an earlier run
+         timeout 3600 "$PY" -m gdown --folder "$gdrive" -O "$DATA/extracted/esrgan_results" --quiet; } &&
+       unpack_archives "$DATA/extracted/esrgan_results" &&
+       placed=$(place_published "$DATA/extracted/esrgan_results") && [ -n "$placed" ]; then
+    echo "$placed"
+    touch "$DATA/.done_esrgan_results_v2"
+    note esrgan_results ok "$(grep -c '^placed' <<< "$placed") set/method folder(s) in sr/<set>/<method>/ from $gdrive"
   else
-    note esrgan_results skipped "gdown could not fetch $gdrive (large folders need archives inside; unpack by hand into data/sr/<set>/ESRGAN/)"
+    note esrgan_results skipped "gdown could not fetch $gdrive (not reachable, or more files than gdown lists); unpack it by hand into data/sr/<set>/ESRGAN/"
   fi
 else
   note optional_sets skipped "--skip-optional"
@@ -204,12 +264,13 @@ for dir in "$DATA"/hr/*/; do
   "${MAKE_INPUTS[@]}" bicubic --src "$dir" --dst "$DATA/sr/$set/bicubic_x4" || note "bicubic_$set" failed "bicubic generation failed"
 done
 
-if [ -s "$DATA/hr/div2k_val/0801.png" ]; then
-  "${MAKE_INPUTS[@]}" inputs --hr "$DATA/hr/div2k_val/0801.png" --fallback-dir "$ROOT/tests/images" --out "$DATA/inputs"
-else
-  "${MAKE_INPUTS[@]}" inputs --fallback-dir "$ROOT/tests/images" --out "$DATA/inputs"
-fi || { note inputs failed "could not create the fixed inputs"; exit 1; }
-"${MAKE_INPUTS[@]}" inputs --quick --fallback-dir "$ROOT/tests/images" --out "$DATA/inputs" || exit 1
-note inputs ok "data/inputs/manifest.json"
+# fixed inputs of the scaling experiments: super-resolution outputs (x4 bicubic of DIV2K), or
+# synthetic stand-ins built from the bundled images when DIV2K is not available
+input_args=(--count "$SCALING" --fallback-sr-dir "$DATA/sr/bundled/bicubic_x4" --fallback-dir "$ROOT/tests/images" --out "$DATA/inputs")
+"${MAKE_INPUTS[@]}" inputs --sr-dir "$DATA/sr/div2k_val/bicubic_x4" "${input_args[@]}" ||
+  { note inputs failed "could not create the fixed inputs"; exit 1; }
+"${MAKE_INPUTS[@]}" inputs --quick "${input_args[@]}" || exit 1
+n_inputs=$("$PY" -c 'import json, sys; m = json.load(open(sys.argv[1])); i = m.get("scaling_images", {}); print(i.get("used", "?"), "synthetic stand-in(s)" if i.get("synthetic") else "DIV2K x4 bicubic output(s)")' "$DATA/inputs/manifest.json" 2>/dev/null || echo "?")
+note inputs ok "data/inputs/manifest.json: $n_inputs, each as 1080x800 crop and complete image"
 
 echo "Data status written to $STATUS"

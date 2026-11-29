@@ -11,6 +11,14 @@ make -C cuda            # needs nvcc and an NVIDIA GPU; builds ./pi_eval_cuda
 bash cuda/run_experiments.sh results/cuda     # timings for the report
 ```
 
+`cuda/run_experiments.sh` reads the fixed inputs from `data/inputs/manifest.json` (written by
+`tools/fetch_data.sh`): by default the first 3 images at both sizes, the 1080x800 crop and
+the complete 2K image (`--images K`). Every configuration is launched 3 times as separate
+processes (`--launches N`) with 5 evaluations each (`--reps R`), for all CPU threads and for
+one, and writes `<input id>_t<threads>_L<launch>.report`. Without a manifest it falls back to
+the bundled test images. `run_all.sh` calls it when `nvcc` and a GPU are present, and then
+times the PI of the pyiqa package on the same GPU (see [docs/EXPERIMENTS.md](../docs/EXPERIMENTS.md)).
+
 **Status.** The kernels were checked by running them on a CPU emulation of the CUDA thread
 model (real threads per block, real barriers for `__syncthreads()`): on a small image the
 SSIM features agree with the CPU modules to 7e-14 and all 18 GGD shapes are identical. Run
