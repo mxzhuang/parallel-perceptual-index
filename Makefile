@@ -48,14 +48,21 @@ build/gprof/%.o: src/%.cpp $(HDR)
 test: pi_eval
 	./pi_eval --timing tests/images/*_y.png
 
-# Accuracy checks:
+# Accuracy checks; each step fails the target with a non-zero exit status:
 #   1. GGD lookup: binary search returns the same index as the linear search
 #   2. sequential baseline against the reference outputs of the official code
-#   3. every parallel configuration against the sequential baseline
+#      (tests/compare.py: missing images, malformed or NaN values, any difference in Ma or
+#      in a forest output, or |dPI| >= 1e-4 are failures)
+#   3. PIRM preprocessing (--pirm on the RGB test images) against a recomputation of the
+#      Y channel, and the stored Y images against the tool that made them
+#   4. images too small to be scored are reported as invalid and get no score
+#   5. every parallel configuration against the sequential baseline
 check: pi_eval pi_eval_seq tests/test_ggd
 	./tests/test_ggd
 	./pi_eval_seq --dump tests/cpp_dump.txt tests/images/*_y.png > /dev/null
 	python3 tests/compare.py reference/octave_reference.txt tests/cpp_dump.txt
+	python3 tests/check_preprocessing.py
+	python3 tests/check_invalid.py
 	python3 tests/check_parallel.py
 
 tests/test_ggd: tests/test_ggd.cpp src/ggd.cpp src/matlab_compat.cpp $(HDR)
