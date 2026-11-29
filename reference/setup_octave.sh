@@ -3,7 +3,12 @@
 # values in reference/octave_reference.txt). Tested with Octave 8.4 on Ubuntu 24.04.
 #
 #   sudo apt-get install octave octave-image octave-signal octave-dev
-#   bash reference/setup_octave.sh <work_dir>
+#   bash reference/setup_octave.sh <work_dir> [<models_dir>]
+#
+# <models_dir> is where the converted model files of the C++ port are written (default:
+# models/ of this repository, as tools/fetch_models.sh does). Pass another directory to
+# leave models/ untouched, for example when the environment is prepared during a
+# measurement campaign.
 #
 # What it does
 #   1. clones the official code: chaoma99/sr-metric (Ma) and roimehrez/PIRM2018
@@ -26,6 +31,8 @@
 set -euo pipefail
 WORK=${1:-octave_ref}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
+MODELS=${2:-$HERE/models}
+mkdir -p "$MODELS" && MODELS=$(cd "$MODELS" && pwd)
 mkdir -p "$WORK" && cd "$WORK"
 
 [ -d sr-metric ] || git clone --depth 1 https://github.com/chaoma99/sr-metric.git
@@ -45,7 +52,7 @@ sed 's/#include <matrix.h>.*//' sr-metric/external/matlabPyrTools/MEX/pointOp.c 
 
 [ -f sr-metric/model_original.mat ] || cp sr-metric/model.mat sr-metric/model_original.mat
 python3 "$HERE"/tools/convert_models.py --ma sr-metric/model_original.mat \
-    --niqe niqe_release/modelparameters.mat --out "$HERE"/models \
+    --niqe niqe_release/modelparameters.mat --out "$MODELS" \
     --octave-model sr-metric/model.mat
 
 echo "Octave reference environment ready in $(pwd)"

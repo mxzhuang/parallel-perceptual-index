@@ -12,27 +12,45 @@ Every measurement is taken from the machine-readable file that pi_eval writes wi
                     exit status, elapsed time
   <name>.log        stdout and stderr of the run
 
-A configuration whose .meta.json reports success is not run again, so an interrupted
-session continues where it stopped (use --force to repeat everything).
+A run whose .meta.json reports success is not run again, so an interrupted session continues
+where it stopped (use --force to repeat everything).
 
-Repetitions of a single-image configuration are done inside one process: the image is given
-R times after --warmup, and the report holds one line (wall time and module times) per
-repetition. Throughput runs (E6) are whole-process measurements and are repeated as
-separate processes.
+Repetition happens at two levels. A launch is one process. Inside a launch of a single-image
+configuration the image is evaluated R times after --warmup (--reps), and the report holds
+one line (wall time and module times) per evaluation. Every configuration is launched
+several times (--launches, --e2-launches), because the speed of a process can settle at a
+different level from one launch to the next; report names end in _L<k> and the labels carry
+the launch number. Launches are interleaved: all configurations of an experiment are run
+once before any of them is run a second time. Throughput runs (E6) are whole-process
+measurements; their repetitions (--e6-reps) are launches as well.
+
+Inputs. The manifest written by tools/make_inputs.py lists the fixed inputs: several
+super-resolution outputs, each at two size classes (a 1080x800 centre crop and the complete
+2K image). E2 uses all of them; E1, E3, E4 and E5 use the first image at both size classes.
 
 Experiments
   E1  cost breakdown     sequential baseline and faithful variant, per-module times
-  E2  strong scaling     naive / intra / graph over a thread sweep, both inputs
-  E3  ablations          every design switch at the maximum thread count and at half of it
-  E4  load balance       per-thread busy time of the M2, M6 and M7 loops
-  E5  task trace         start/end/thread of every module task (Gantt chart)
-  E6  throughput         image-level, module-level and hybrid parallelism over an image set
+  E2  strong scaling     naive / intra / graph over a thread sweep, every input
+  E3  ablations          every design switch at the maximum thread count and at a second one:
+                         one thread per physical core with hyper-threading, the fast cores on a
+                         hybrid processor, else half the maximum
+  E4  load balance       per-thread busy time of the M2, M6 and M7 loops, at the maximum thread
+                         count and, with hyper-threading or a hybrid processor, at the second one
+  E5  task trace         start/end/thread of every module task (Gantt chart), same thread counts
+  E6  throughput         (scaling) strong scaling of the image-level strategies over one
+                         complete image set: one image per thread, all threads inside one
+                         image, hybrids (T/2, T/4, T/8 images at a time), for every thread
+                         count of the sweep
+                         (matrix) the strategies, with and without prefetching, at the
+                         maximum thread count over the complete x4 bicubic set of every
+                         test set that is present
   E7  real data          correctness check on dataset images, PI of every set and method
 """
 import argparse
 import glob
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -41,6 +59,9 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ALL = ["E1", "E2", "E3", "E4", "E5", "E6", "E7"]
+# Version of the report names and labels. Reports of an older layout (one launch per
+# configuration, one input image) are neither reused nor summarized.
+LAYOUT = 2
 IMAGE_EXT = (".png", ".bmp", ".jpg", ".jpeg")
 
 # Design switches: (group, command-line option, values); the first value is the default.
@@ -65,6 +86,17 @@ def log(msg):
 
 def tag(value):
     return value.replace(",", "-")
+
+
+def cpu_jiffies():
+    """(busy, total) CPU time of the whole machine from /proc/stat, in clock ticks; None if unreadable."""
+    try:
+        with open("/proc/stat") as f:
+            v = [int(x) for x in f.readline().split()[1:]]
+        idle = v[3] + (v[4] if len(v) > 4 else 0)  # idle + iowait
+        return sum(v[:8]) - idle, sum(v[:8])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def images_in(folder):
@@ -196,7 +228,8 @@ class Runner:
         meta_path = os.path.join(out, name + ".meta.json")
         if not self.a.force and os.path.isfile(meta_path) and os.path.isfile(report):
             try:
-                if json.load(open(meta_path)).get("returncode") in (0, 2):
+                old = json.load(open(meta_path))
+                if old.get("returncode") in (0, 2) and old.get("layout") == LAYOUT:
                     self.reused += 1
                     return True
             except ValueError:
@@ -211,6 +244,11 @@ class Runner:
         if binary == "pi_eval_seq" and self.taskset and self.cores:
             pinned_cpu = self.cores[0][1][0] if cpu is None else cpu
             cmd = [self.taskset, "-c", str(pinned_cpu), *cmd]
+        try:
+            loadavg = os.getloadavg()[0]
+        except OSError:
+            loadavg = None
+        j0, c0 = cpu_jiffies(), os.times()
         t0 = time.time()
         with open(os.path.join(out, name + ".log"), "w") as lf:
             lf.write("$ " + " ".join(shlex.quote(c) for c in cmd) + "\n")
@@ -225,8 +263,19 @@ class Runner:
                 rc = -2
                 lf.write(f"\ncould not start: {e}\n")
         elapsed = time.time() - t0
-        meta = {"experiment": exp, "name": name, "binary": binary, "command": cmd, "omp_env": omp,
-                "pinned_cpu": pinned_cpu,
+        # CPU time that other processes used while this run was going on, in CPUs: busy time of the
+        # whole machine minus the CPU time of the run itself. A measurement taken while someone
+        # else was computing can then be recognized afterwards (tools/summarize_results.py).
+        j1, c1 = cpu_jiffies(), os.times()
+        load = {"loadavg_before": None if loadavg is None else round(loadavg, 2)}
+        if j0 and j1 and elapsed > 0:
+            tick = os.sysconf("SC_CLK_TCK")
+            own = (c1.children_user - c0.children_user) + (c1.children_system - c0.children_system)
+            busy = (j1[0] - j0[0]) / tick
+            load.update(machine_busy_cpus=round(busy / elapsed, 3), own_cpus=round(own / elapsed, 3),
+                        outside_cpus=round(max(0.0, busy - own) / elapsed, 3))
+        meta = {"layout": LAYOUT, "experiment": exp, "name": name, "binary": binary, "command": cmd, "omp_env": omp,
+                "pinned_cpu": pinned_cpu, "load": load,
                 "warmup": warmup, "returncode": rc, "elapsed_seconds": round(elapsed, 3),
                 "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "files": [os.path.basename(f) for f in extra_files]}
         meta.update(labels)
@@ -238,7 +287,7 @@ class Runner:
         else:
             self.failed += 1
             self.failures.append(f"{exp}/{name} (exit {rc})")
-        log(f"  {exp} {name:58s} {elapsed:7.1f} s{'' if ok else '   FAILED (exit %d)' % rc}")
+        log(f"  {exp} {name:64s} {elapsed:7.1f} s{'' if ok else '   FAILED (exit %d)' % rc}")
         return ok
 
 
@@ -250,7 +299,14 @@ def load_inputs(a):
     for e in inputs:
         if not os.path.isfile(e["path"]):
             sys.exit(f"input {e['path']} is missing: run tools/fetch_data.sh again")
+        e.setdefault("size_class", e["id"])
+        e.setdefault("image", "")
     return inputs
+
+
+def first_image(inputs):
+    """The inputs that come from the first image: one per size class."""
+    return [i for i in inputs if i["image"] == inputs[0]["image"]]
 
 
 def image_sets(a):
@@ -267,142 +323,296 @@ def image_sets(a):
     return sets
 
 
-def throughput_set(a, sets, tmax):
-    """Image list of E6: DIV2K bicubic outputs when present, else the bundled fallback set."""
-    name = "bundled"
-    if not a.quick and ("div2k_val", "bicubic_x4") in sets:
-        name = "div2k_val"
-    imgs = list(sets.get((name, "bicubic_x4"), []))
-    if not imgs:
-        return name, imgs
-    if a.quick:
-        return name, imgs[:4]
-    want = a.e6_images if a.e6_images > 0 else max(24, 2 * tmax)
-    if a.e6_images < 0:
-        want = len(imgs)
-    if name == "bundled":  # few small images: repeat them so that every worker has work
-        imgs = (imgs * (want // len(imgs) + 1))[:want]
-    return name, imgs[:want]
+def set_rank(name):
+    """Order of the image sets in E6: DIV2K, PIRM validation and test, the classic sets, the rest."""
+    low = name.lower()
+    if low.startswith("div2k"):
+        return (0, low)
+    if low.startswith("pirm"):
+        if "self" in low:
+            return (3, low)
+        return (1 if "val" in low else 2 if "test" in low else 3, low)
+    classic = ["set5", "set14", "bsd100", "urban100"]
+    return (4 + classic.index(low), low) if low in classic else (9, low)
 
 
-def base_labels(inp, mode, threads, **kw):
-    d = {"input": inp["id"], "input_width": inp["width"], "input_height": inp["height"], "mode": mode,
-         "threads": threads}
+def mean_pixels(paths):
+    """Mean number of pixels of the images (header reads only); 0 if Pillow is missing."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return 0
+    total = n = 0
+    for p in paths:
+        try:
+            with Image.open(p) as im:
+                total += im.width * im.height
+                n += 1
+        except OSError:
+            pass
+    return total / n if n else 0
+
+
+def throughput_plan(a, sets, tmax):
+    """What E6 runs on.
+
+    Returns {"sets": [(name, images)], "scaling": (name, images) or None, "pixels": {name: mean}}.
+    The strategy matrix uses the complete x4 bicubic set of every test set with at least two
+    images (--e6-images caps the number of images per set). The strong scaling of the
+    image-level strategies uses one complete set: a PIRM test set if there is one, else the
+    100-image set with the smallest images, else the set with the most images. With --quick,
+    or when no test set is available, the bundled set is used for both.
+    """
+    def cap(imgs):
+        return imgs[:a.e6_images] if a.e6_images > 0 else imgs
+
+    bundled = list(sets.get(("bundled", "bicubic_x4"), []))
+    found = [] if a.quick else sorted(((s, imgs) for (s, m), imgs in sets.items()
+                                       if m == "bicubic_x4" and s != "bundled" and len(imgs) >= 2),
+                                      key=lambda x: set_rank(x[0]))
+    if not found:
+        if len(bundled) < 2:
+            return {"sets": [], "scaling": None, "pixels": {}}
+        if a.quick:
+            imgs = bundled[:4]
+        else:  # few small images: repeat them so that every worker has work
+            want = a.e6_images if a.e6_images > 0 else max(24, 2 * tmax)
+            imgs = (bundled * (want // len(bundled) + 1))[:want]
+        return {"sets": [("bundled", imgs)], "scaling": ("bundled", imgs), "pixels": {"bundled": mean_pixels(bundled)}}
+    pixels = {s: mean_pixels(imgs) for s, imgs in found}
+    names = [s for s, _ in found]
+    pick = ([s for s in names if s.lower().startswith("pirm_test")]
+            or [s for s in names if s.lower().startswith("pirm") and "test" in s.lower() and "self" not in s.lower()])
+    if not pick:
+        hundred = [s for s, imgs in found if len(imgs) == 100]
+        pick = [min(hundred, key=lambda s: (pixels[s], s))] if hundred else [max(found, key=lambda x: len(x[1]))[0]]
+    scaling = next((s, cap(imgs)) for s, imgs in found if s == pick[0])
+    return {"sets": [(s, cap(imgs)) for s, imgs in found], "scaling": scaling, "pixels": pixels}
+
+
+def set_tag(name, imgs):
+    """Part of an E6 report name: the set and the number of images that were used."""
+    return f"{re.sub(r'[^A-Za-z0-9-]+', '-', name)}_n{len(imgs)}"
+
+
+def write_listing(r, name, imgs):
+    out = os.path.join(r.raw, "E6")
+    os.makedirs(out, exist_ok=True)
+    listing = os.path.join(out, f"images_{set_tag(name, imgs)}.txt")
+    with open(listing, "w") as f:
+        f.write("\n".join(imgs) + "\n")
+    return listing
+
+
+def base_labels(inp, mode, threads, launch, **kw):
+    d = {"input": inp["id"], "size_class": inp["size_class"], "image": inp["image"], "input_width": inp["width"],
+         "input_height": inp["height"], "mode": mode, "threads": threads, "launch": launch}
     d.update(kw)
     return d
 
 
-def e1(r, inputs, reps):
-    inp = inputs[0]
-    r.run("E1", f"{inp['id']}_seq", "pi_eval_seq", ["--mode", "seq"], [inp["path"]] * reps,
-          base_labels(inp, "seq", 1, variant="baseline"))
-    if r.hybrid and r.taskset:
-        # the same baseline on one of the slowest cores: the ratio of the two times is the
-        # relative speed of the core types, needed to judge scaling beyond the fast cores
-        r.run("E1", f"{inp['id']}_seq_slow_core", "pi_eval_seq", ["--mode", "seq"], [inp["path"]] * reps,
-              base_labels(inp, "seq", 1, variant="baseline_slow_core"), cpu=r.cores[-1][1][0])
+def e1(r, inputs, reps, launches):
+    # both size classes of the first image, so that the faithful variant, the baseline and the
+    # parallel versions (E2) can be compared on one and the same input for each size
+    for k in range(launches):
+        for inp in first_image(inputs):
+            r.run("E1", f"{inp['id']}_seq_L{k}", "pi_eval_seq", ["--mode", "seq"], [inp["path"]] * reps,
+                  base_labels(inp, "seq", 1, k, variant="baseline"))
+            if r.hybrid and r.taskset:
+                # the same baseline on one of the slowest cores: the ratio of the two times is the
+                # relative speed of the core types, needed to judge scaling beyond the fast cores
+                r.run("E1", f"{inp['id']}_seq_slow_core_L{k}", "pi_eval_seq", ["--mode", "seq"], [inp["path"]] * reps,
+                      base_labels(inp, "seq", 1, k, variant="baseline_slow_core"), cpu=r.cores[-1][1][0])
+            if r.a.skip_faithful:
+                continue
+            # one evaluation and no warm-up per launch: the faithful variant takes minutes per image
+            r.run("E1", f"{inp['id']}_faithful_L{k}", "pi_eval_seq", ["--mode", "seq", "--faithful"], [inp["path"]],
+                  base_labels(inp, "seq", 1, k, variant="faithful"), warmup=False, timeout=6 * 3600)
     if r.a.skip_faithful:
         log("  E1 faithful variant skipped (--skip-faithful)")
-        return
-    # one repetition and no warm-up: the faithful variant takes minutes per image
-    r.run("E1", f"{inp['id']}_faithful", "pi_eval_seq", ["--mode", "seq", "--faithful"], [inp["path"]],
-          base_labels(inp, "seq", 1, variant="faithful"), warmup=False, timeout=6 * 3600)
 
 
-def e2(r, inputs, reps, sweep):
-    for inp in inputs:
-        r.run("E2", f"{inp['id']}_seq", "pi_eval_seq", ["--mode", "seq"], [inp["path"]] * reps,
-              base_labels(inp, "seq", 1, baseline=True))
-        for mode in ("naive", "intra", "graph"):
-            for t in sweep:
-                r.run("E2", f"{inp['id']}_{mode}_t{t}", "pi_eval", ["--mode", mode, "--threads", str(t)],
-                      [inp["path"]] * reps, base_labels(inp, mode, t))
+def e2(r, inputs, reps, sweep, launches):
+    for k in range(launches):
+        for inp in inputs:
+            r.run("E2", f"{inp['id']}_seq_L{k}", "pi_eval_seq", ["--mode", "seq"], [inp["path"]] * reps,
+                  base_labels(inp, "seq", 1, k, baseline=True))
+            for mode in ("naive", "intra", "graph"):
+                for t in sweep:
+                    r.run("E2", f"{inp['id']}_{mode}_t{t}_L{k}", "pi_eval", ["--mode", mode, "--threads", str(t)],
+                          [inp["path"]] * reps, base_labels(inp, mode, t, k))
 
 
 def second_thread_count(r, tmax):
-    """The smaller thread count of E3 and E4: half the maximum, or, on a hybrid processor,
-    the number of fast cores, so that one set of runs uses identical cores only."""
+    """The smaller thread count of E3: on a hybrid processor the number of fast cores, so that
+    one set of runs uses identical cores only; with hyper-threading one thread per physical
+    core; else half the maximum."""
     if r.hybrid:
         fast = fast_core_count(r.cores)
         return fast if 2 <= fast < tmax else 0
+    if 2 <= r.physical < tmax:
+        return r.physical
     return tmax // 2 if tmax // 2 >= 2 else 0
 
 
-def e3(r, inputs, reps, tmax):
-    inp = inputs[0]
+def e3_thread_counts(r, tmax):
     second = second_thread_count(r, tmax)
-    for t in [tmax] + ([second] if second else []):
-        for mode in ("intra", "graph"):
-            common = ["--mode", mode, "--threads", str(t)]
-            r.run("E3", f"{inp['id']}_{mode}_t{t}_default", "pi_eval", common, [inp["path"]] * reps,
-                  base_labels(inp, mode, t, group="default", value="default", is_default=True))
-            for group, opt, values in ([] if r.a.quick and mode == "graph" else SWITCHES):
-                for v in values[1:]:
-                    r.run("E3", f"{inp['id']}_{mode}_t{t}_{group}-{tag(v)}", "pi_eval", common + [opt, v],
-                          [inp["path"]] * reps, base_labels(inp, mode, t, group=group, value=v, is_default=False))
-        r.run("E3", f"{inp['id']}_graph_t{t}_light-serial", "pi_eval",
-              ["--mode", "graph", "--threads", str(t), "--light", "serial"], [inp["path"]] * reps,
-              base_labels(inp, "graph", t, group="light", value="serial", is_default=False))
+    return [tmax] + ([second] if second else [])
 
 
-def e4(r, inputs, reps, tmax):
+def e3(r, inputs, reps, tmax, launches):
+    for k in range(launches):
+        for inp in first_image(inputs):
+            for t in e3_thread_counts(r, tmax):
+                for mode in ("intra", "graph"):
+                    common = ["--mode", mode, "--threads", str(t)]
+                    r.run("E3", f"{inp['id']}_{mode}_t{t}_default_L{k}", "pi_eval", common, [inp["path"]] * reps,
+                          base_labels(inp, mode, t, k, group="default", value="default", is_default=True))
+                    for group, opt, values in ([] if r.a.quick and mode == "graph" else SWITCHES):
+                        for v in values[1:]:
+                            r.run("E3", f"{inp['id']}_{mode}_t{t}_{group}-{tag(v)}_L{k}", "pi_eval", common + [opt, v],
+                                  [inp["path"]] * reps, base_labels(inp, mode, t, k, group=group, value=v, is_default=False))
+                r.run("E3", f"{inp['id']}_graph_t{t}_light-serial_L{k}", "pi_eval",
+                      ["--mode", "graph", "--threads", str(t), "--light", "serial"], [inp["path"]] * reps,
+                      base_labels(inp, "graph", t, k, group="light", value="serial", is_default=False))
+
+
+def e4_thread_counts(r, tmax):
+    """Thread counts of the load-balance experiment E4 and of the task trace E5: the maximum,
+    and a second count wherever the maximum mixes unequal hardware threads. On a hybrid
+    processor that is the fast cores alone, because unequal cores unbalance a static schedule
+    by themselves. With hyper-threading it is one thread per physical core, which is also
+    where the version without the task graph tends to be fastest."""
+    if r.hybrid:
+        second = second_thread_count(r, tmax)
+    else:
+        second = r.physical if 2 <= r.physical < tmax else 0
+    return [tmax] + ([second] if second else [])
+
+
+def e4(r, inputs, reps, tmax, launches):
     # no warm-up: --balance accumulates over everything the process evaluates
-    inp = inputs[0]
-    # on a hybrid processor also at the fast cores alone: unequal cores unbalance a static
-    # schedule by themselves, and the two thread counts separate that from the schedule
-    counts = [tmax] + ([second_thread_count(r, tmax)] if r.hybrid and second_thread_count(r, tmax) else [])
-    for t in counts:
-        for group, opt, values in BALANCE:
-            for v in values:
-                r.run("E4", f"{inp['id']}_intra_t{t}_{group}-{tag(v)}", "pi_eval",
-                      ["--mode", "intra", "--threads", str(t), "--balance", opt, v], [inp["path"]] * reps,
-                      base_labels(inp, "intra", t, group=group, value=v, is_default=v == values[0]), warmup=False)
+    for k in range(launches):
+        for inp in first_image(inputs):
+            for t in e4_thread_counts(r, tmax):
+                for group, opt, values in BALANCE:
+                    for v in values:
+                        r.run("E4", f"{inp['id']}_intra_t{t}_{group}-{tag(v)}_L{k}", "pi_eval",
+                              ["--mode", "intra", "--threads", str(t), "--balance", opt, v], [inp["path"]] * reps,
+                              base_labels(inp, "intra", t, k, group=group, value=v, is_default=v == values[0]),
+                              warmup=False)
 
 
-def e5(r, inputs, tmax):
-    inp = inputs[0]
-    for mode in ("intra", "graph"):
-        name = f"{inp['id']}_{mode}_t{tmax}"
-        trace = os.path.join(r.raw, "E5", name + ".trace")
-        os.makedirs(os.path.dirname(trace), exist_ok=True)
-        r.run("E5", name, "pi_eval", ["--mode", mode, "--threads", str(tmax), "--trace", trace], [inp["path"]],
-              base_labels(inp, mode, tmax), extra_files=[trace])
+def e5(r, inputs, tmax, launches):
+    for k in range(launches):
+        for inp in first_image(inputs):
+            for t in e4_thread_counts(r, tmax):
+                for mode in ("intra", "graph"):
+                    name = f"{inp['id']}_{mode}_t{t}_L{k}"
+                    trace = os.path.join(r.raw, "E5", name + ".trace")
+                    os.makedirs(os.path.dirname(trace), exist_ok=True)
+                    r.run("E5", name, "pi_eval", ["--mode", mode, "--threads", str(t), "--trace", trace], [inp["path"]],
+                          base_labels(inp, mode, t, k), extra_files=[trace])
 
 
-def e6(r, sets, tmax, reps):
-    set_name, imgs = throughput_set(r.a, sets, tmax)
-    if not imgs:
+def hybrid_workers(t):
+    """Image workers of the hybrid strategies at T threads: [(rule, K)] for K = T/2, T/4 and T/8,
+    each kept only when it gives at least 2 workers with at least 2 threads per image.
+    Every image gets floor(T / K) threads, so K * floor(T / K) threads are busy."""
+    out = []
+    for d in (2, 4, 8):
+        k = t // d
+        if k >= 2 and t // k >= 2 and k not in [x[1] for x in out]:
+            out.append((f"T/{d}", k))
+    return out
+
+
+def matrix_runs(tmax, quick):
+    """Strategy matrix of E6: (strategy, mode, image workers, prefetch, forest order, workers rule)."""
+    if quick:  # one run of each kind
+        return [("per_image", "intra", tmax, 0, "image", "T"), ("per_image", "intra", tmax, 1, "image", "T"),
+                ("in_image", "intra", 1, 0, "image", "1"), ("in_image", "graph", 1, 0, "image", "1"),
+                ("per_image", "intra", tmax, 0, "tree", "T")]
+    configs = [("per_image", "intra", tmax, "T")]                              # (a) one image per thread
+    configs += [("in_image", "intra", 1, "1"), ("in_image", "graph", 1, "1")]  # (b) all threads in one image
+    configs += [("hybrid", "intra", k, rule) for rule, k in hybrid_workers(tmax)]  # (c) K images, T / K threads each
+    runs = [(s, m, k, p, "image", rule) for (s, m, k, rule) in configs for p in (0, 1)]
+    return runs + [("per_image", "intra", tmax, 0, "tree", "T"), ("in_image", "intra", 1, 0, "tree", "1")]
+
+
+def scaling_runs(t):
+    """Image-level strategies of the E6 strong scaling at T threads: (strategy, mode, image
+    workers, workers rule). With one thread the strategies coincide, so only the two modes
+    are run."""
+    runs = [("per_image", "intra", t, "T")] if t > 1 else []            # one image per thread
+    runs += [("in_image", "graph", 1, "1"), ("in_image", "intra", 1, "1")]  # all threads inside one image
+    return runs + [("hybrid", "intra", k, rule) for rule, k in hybrid_workers(t)]
+
+
+def e6_scaling(r, plan6, sweep, reps):
+    if not plan6["scaling"]:
+        log("  E6 scaling skipped: no image set available (run tools/fetch_data.sh)")
+        return
+    set_name, imgs = plan6["scaling"]
+    listing = write_listing(r, set_name, imgs)
+    stem = f"scaling_{set_tag(set_name, imgs)}"
+    log(f"  E6 strong scaling of the image-level strategies: set {set_name}, {len(imgs)} image(s), "
+        f"threads {sweep}, {reps} launch(es)")
+    for rep in range(reps):
+        labels = {"group": "scaling", "set": set_name, "n_images": len(imgs), "prefetch": 0, "rf_order": "image",
+                  "launch": rep, "repetition": rep}
+        # the sequential baseline over the same set, pinned like every sequential run
+        r.run("E6", f"{stem}_seq_r{rep}", "pi_eval_seq", ["--mode", "seq", "--list", listing], [],
+              dict(labels, mode="seq", threads=1, image_workers=1, strategy="sequential", workers_rule="1"),
+              bind="spread,close")
+        for t in sweep:
+            for strategy, mode, k, rule in scaling_runs(t):
+                r.run("E6", f"{stem}_{strategy}_{mode}_t{t}_k{k}_r{rep}", "pi_eval",
+                      ["--mode", mode, "--threads", str(t), "--image-workers", str(k), "--rf-order", "image", "--list", listing],
+                      [], dict(labels, mode=mode, threads=t, image_workers=k, strategy=strategy, workers_rule=rule),
+                      bind="spread,close")
+
+
+def e6_matrix(r, plan6, tmax, reps):
+    if not plan6["sets"]:
         log("  E6 skipped: no image set available (run tools/fetch_data.sh)")
         return
-    out = os.path.join(r.raw, "E6")
-    os.makedirs(out, exist_ok=True)
-    listing = os.path.join(out, "images.txt")
-    with open(listing, "w") as f:
-        f.write("\n".join(imgs) + "\n")
-    hybrid = sorted({tmax // d for d in (2, 4, 8) if 2 <= tmax // d < tmax})
-    configs = [("per_image", "intra", tmax)]                        # (a) one image per thread
-    configs += [("in_image", "intra", 1), ("in_image", "graph", 1)]  # (b) all threads in one image
-    configs += [("hybrid", "intra", k) for k in hybrid]             # (c) K images, tmax / K threads each
-    runs = [(s, m, k, p, "image") for (s, m, k) in configs for p in (0, 1)]
-    runs += [("per_image", "intra", tmax, 0, "tree"), ("in_image", "intra", 1, 0, "tree")]
-    if r.a.quick:  # one run of each kind
-        runs = [("per_image", "intra", tmax, 0, "image"), ("per_image", "intra", tmax, 1, "image"),
-                ("in_image", "intra", 1, 0, "image"), ("in_image", "graph", 1, 0, "image"),
-                ("per_image", "intra", tmax, 0, "tree")]
-    log(f"  E6 image set: {set_name}, {len(imgs)} image(s), {len(runs)} configuration(s) x {reps} run(s)")
-    for strategy, mode, k, prefetch, order in runs:
-        args = ["--mode", mode, "--threads", str(tmax), "--image-workers", str(k), "--rf-order", order, "--list", listing]
-        if prefetch:
-            args.append("--prefetch")
-        for rep in range(reps):
-            name = f"{strategy}_{mode}_k{k}_{'prefetch' if prefetch else 'noprefetch'}_rf-{order}_r{rep}"
-            # image level spread over the machine, each image's team on neighbouring cores
-            r.run("E6", name, "pi_eval", args, [], {"mode": mode, "threads": tmax, "image_workers": k,
-                  "strategy": strategy, "prefetch": prefetch, "rf_order": order, "set": set_name,
-                  "n_images": len(imgs), "repetition": rep}, bind="spread,close")
+    runs = matrix_runs(tmax, r.a.quick)
+    log(f"  E6 strategy matrix: {len(runs)} configuration(s) x {reps} launch(es) on "
+        + ", ".join(f"{s} ({len(imgs)})" for s, imgs in plan6["sets"]))
+    for rep in range(reps):
+        for set_name, imgs in plan6["sets"]:
+            listing = write_listing(r, set_name, imgs)
+            for strategy, mode, k, prefetch, order, rule in runs:
+                args = ["--mode", mode, "--threads", str(tmax), "--image-workers", str(k), "--rf-order", order,
+                        "--list", listing]
+                if prefetch:
+                    args.append("--prefetch")
+                name = (f"{set_tag(set_name, imgs)}_{strategy}_{mode}_k{k}_{'prefetch' if prefetch else 'noprefetch'}"
+                        f"_rf-{order}_r{rep}")
+                # image level spread over the machine, each image's team on neighbouring cores
+                r.run("E6", name, "pi_eval", args, [], {"group": "matrix", "mode": mode, "threads": tmax,
+                      "image_workers": k, "strategy": strategy, "workers_rule": rule, "prefetch": prefetch,
+                      "rf_order": order, "set": set_name, "n_images": len(imgs), "launch": rep, "repetition": rep},
+                      bind="spread,close")
 
 
-def e7(r, sets, tmax):
+def e6(r, plan6, sweep, tmax, reps):
+    """Scaling first: it is the shorter part, and an interrupted run then still has it."""
+    errors = []
+    for part in (lambda: e6_scaling(r, plan6, sweep, reps), lambda: e6_matrix(r, plan6, tmax, reps)):
+        try:
+            part()
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the other part must still run
+            errors.append(str(exc))
+            log(f"  E6 part stopped: {exc}")
+    if errors:
+        raise RuntimeError("; ".join(errors))
+
+
+def e7(r, sets, tmax, inputs):
     out = os.path.join(r.raw, "E7")
     os.makedirs(out, exist_ok=True)
     quick = r.a.quick
@@ -414,12 +624,15 @@ def e7(r, sets, tmax):
     for s in names:
         picked += [(s, p) for p in sets[(s, "bicubic_x4")][:2]]
     picked = picked[:2 if quick else 6] or [("bundled", p) for p in sets.get(("bundled", "bicubic_x4"), [])[:2 if quick else 3]]
+    # the first image of the timing experiments, at both size classes
+    picked += [("input", i["path"]) for i in first_image(inputs)]
     log_path = os.path.join(out, "check_parallel.log")
     meta_path = os.path.join(out, "check_parallel.meta.json")
     done = False
     if not r.a.force and os.path.isfile(meta_path):
         try:
-            done = json.load(open(meta_path)).get("returncode") == 0
+            old = json.load(open(meta_path))
+            done = old.get("returncode") == 0 and old.get("layout") == LAYOUT
         except ValueError:
             pass
     if done:
@@ -437,7 +650,7 @@ def e7(r, sets, tmax):
         link = os.path.join(work, "models")
         if not os.path.exists(link):
             os.symlink(os.path.join(ROOT, "models"), link)
-        threads = ",".join(str(t) for t in sorted({1, min(2, tmax), min(4, tmax)}))
+        threads = ",".join(str(t) for t in sorted({1, min(2, tmax), min(4, tmax), tmax}))
         cmd = [sys.executable, os.path.join(ROOT, "tests", "check_parallel.py"), "--quick", "--pirm",
                "--bin", os.path.join(ROOT, "pi_eval"), "--seq", os.path.join(ROOT, "pi_eval_seq"),
                "--threads", threads, *sample]
@@ -451,7 +664,8 @@ def e7(r, sets, tmax):
                 rc = -1
                 lf.write(f"\n{e}\n")
         shutil.rmtree(work, ignore_errors=True)
-        json.dump({"experiment": "E7", "name": "check_parallel", "command": cmd, "returncode": rc, "images": [p for _s, p in picked],
+        json.dump({"layout": LAYOUT, "experiment": "E7", "name": "check_parallel", "command": cmd, "returncode": rc,
+                   "threads": threads, "images": [p for _s, p in picked],
                    "elapsed_seconds": round(time.time() - t0, 3)}, open(meta_path, "w"), indent=1)
         log(f"  E7 check_parallel on {len(sample)} dataset image(s): {'ok' if rc == 0 else 'FAILED (see %s)' % log_path}")
         if rc == 0:
@@ -474,12 +688,18 @@ def e7(r, sets, tmax):
               "n_images": len(imgs)}, bind="spread,close", warmup=False)
 
 
-def estimate(r, inputs, reps, e6_reps, sweep, tmax, sets, selected):
-    """Rough run-time forecast from one sequential evaluation of the first input."""
+def estimate(r, inputs, n, sweep, tmax, plan6, sets, selected):
+    """Rough run-time forecast from one sequential evaluation of the first input.
+
+    n holds the repetition counts: reps (evaluations per launch), launches, e2_launches,
+    e6_reps. The time of an evaluation is taken as proportional to the number of pixels; 85%
+    of the work of one image is assumed to scale with the thread count, and 95% of the work
+    of an image set, where whole images can run side by side.
+    """
     inp = inputs[0]
     scratch = os.path.join(r.raw, "calibration")
     if not r.run("calibration", f"{inp['id']}_seq", "pi_eval_seq", ["--mode", "seq"], [inp["path"]],
-                 base_labels(inp, "seq", 1), warmup=False):
+                 base_labels(inp, "seq", 1, 0), warmup=False):
         return
     t1 = None
     for line in open(os.path.join(scratch, f"{inp['id']}_seq.report")):
@@ -487,37 +707,49 @@ def estimate(r, inputs, reps, e6_reps, sweep, tmax, sets, selected):
             t1 = float(dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)["wall"])
     if not t1:
         return
-    px0 = inp["width"] * inp["height"]
-    per_px = t1 / px0
+    per_px = t1 / (inp["width"] * inp["height"])
 
-    def par(t_seq, threads):  # assumes 85% of the work scales
-        return t_seq * (0.15 + 0.85 / threads)
+    def seq(i):
+        return per_px * i["width"] * i["height"]
+
+    def factor(threads, scalable=0.85):
+        return (1 - scalable) + scalable / threads
+
+    evals = n["reps"] + 1  # with the warm-up evaluation
+    first = first_image(inputs)
     est = {}
-    n = reps + 1
-    est["E1"] = n * t1
-    est["E2"] = sum(n * per_px * i["width"] * i["height"] * (1 + sum(3 * (0.15 + 0.85 / t) for t in sweep)) for i in inputs)
-    est["E3"] = (2 if tmax >= 4 else 1) * 23 * n * par(t1, tmax)
-    est["E4"] = 9 * reps * par(t1, tmax)
-    est["E5"] = 4 * par(t1, tmax)
-    _name, imgs = throughput_set(r.a, sets, tmax)
-    mean_px = px0
-    if imgs:
-        try:
-            from PIL import Image
-            with Image.open(imgs[0]) as im:
-                mean_px = im.width * im.height
-        except Exception:  # noqa: BLE001 - the forecast is optional
-            pass
-    n_cfg = 8 + 2 * len({tmax // d for d in (2, 4, 8) if 2 <= tmax // d < tmax})
-    est["E6"] = n_cfg * e6_reps * (len(imgs) + 1) * par(per_px * mean_px, tmax)
-    est["E7"] = 60 + sum(len(v) for (s, m), v in sets.items() if not r.a.quick or s == "bundled") * par(t1 / 4, tmax)
+    est["E1"] = n["launches"] * evals * sum(seq(i) for i in first)
+    est["E2"] = n["e2_launches"] * evals * sum(seq(i) for i in inputs) * (1 + 3 * sum(factor(t) for t in sweep))
+    per_switch = 12 if r.a.quick else 23
+    est["E3"] = n["launches"] * evals * per_switch * sum(seq(i) for i in first) * sum(factor(t) for t in e3_thread_counts(r, tmax))
+    est["E4"] = n["launches"] * n["reps"] * 9 * sum(seq(i) for i in first) * sum(factor(t) for t in e4_thread_counts(r, tmax))
+    est["E5"] = n["launches"] * 2 * 2 * sum(seq(i) for i in first) * sum(factor(t) for t in e4_thread_counts(r, tmax))
+    px = plan6["pixels"]
+    parts = {}
+    if plan6["scaling"]:
+        name, imgs = plan6["scaling"]
+        one_pass = (len(imgs) + 1) * per_px * (px.get(name) or inp["width"] * inp["height"])
+        parts["strong scaling"] = n["e6_reps"] * one_pass * (1 + sum(len(scaling_runs(t)) * factor(t, 0.95) for t in sweep))
+    parts["strategy matrix"] = n["e6_reps"] * len(matrix_runs(tmax, r.a.quick)) * factor(tmax, 0.95) * sum(
+        (len(imgs) + 1) * per_px * (px.get(name) or inp["width"] * inp["height"]) for name, imgs in plan6["sets"])
+    est["E6"] = sum(parts.values())
+    check_threads = sorted({1, min(2, tmax), min(4, tmax), tmax})
+    est["E7"] = (sum(len(v) for (s, m), v in sets.items() if not r.a.quick or s == "bundled") * t1 / 4 * factor(tmax)
+                 + (sum(seq(i) for i in first) + 6 * t1 / 4) * (3 + 3 * sum(factor(t) for t in check_threads)))
     total = sum(v for k, v in est.items() if k in selected)
-    log("Estimated run time (rough; assumes 85% of the work scales with the thread count):")
+    log("Estimated run time (rough; assumes time proportional to pixels, 85% of the work of an image and 95% of the "
+        "work of an image set scaling with threads):")
     for k in ALL:
         if k in selected:
-            log(f"  {k}  {est[k] / 60:6.1f} min")
-    log(f"  total about {total / 60:.0f} min" + ("" if r.a.skip_faithful or "E1" not in selected
-        else ", plus the faithful variant (roughly 100x the sequential baseline, one evaluation)"))
+            log(f"  {k}  {est[k] / 60:7.1f} min")
+            if k == "E6":
+                for part, v in parts.items():
+                    log(f"        {v / 60:7.1f} min  {part}")
+    hours = f" ({total / 3600:.1f} h)" if total >= 5400 else ""
+    log(f"  total about {total / 60:.0f} min{hours}" + ("" if r.a.skip_faithful or "E1" not in selected
+        else f", plus the faithful variant ({n['launches']} launch(es) of one evaluation per size class, each roughly 20 "
+             "times the sequential baseline)"))
+    return est
 
 
 def main():
@@ -525,11 +757,13 @@ def main():
     ap.add_argument("--results", required=True, help="results directory of this run")
     ap.add_argument("--data", default=os.path.join(ROOT, "data"))
     ap.add_argument("--only", default="", help="comma-separated subset, e.g. E2,E3 (default: all)")
-    ap.add_argument("--quick", action="store_true", help="smoke test: bundled images, 1 repetition, few thread counts")
-    ap.add_argument("--reps", type=int, default=0, help="repetitions per configuration (default 5; 1 with --quick)")
-    ap.add_argument("--e6-reps", type=int, default=0, help="runs per throughput configuration (default 3; 1 with --quick)")
+    ap.add_argument("--quick", action="store_true", help="smoke test: bundled images, 1 launch, 1 repetition, few thread counts")
+    ap.add_argument("--reps", type=int, default=0, help="evaluations inside one launch of a single-image configuration (default 5; 1 with --quick)")
+    ap.add_argument("--launches", type=int, default=0, help="launches (separate processes) per configuration of E1, E3, E4, E5 (default 3; 1 with --quick)")
+    ap.add_argument("--e2-launches", type=int, default=0, help="launches per configuration of E2 (default 2; 1 with --quick)")
+    ap.add_argument("--e6-reps", type=int, default=0, help="launches per throughput configuration (default 3; 1 with --quick)")
     ap.add_argument("--e6-images", type=int, default=0,
-                    help="images in the throughput set (default max(24, 2 x threads); -1 = the whole set)")
+                    help="cap on the images used per set in E6 (default: every image of the set)")
     ap.add_argument("--e7-max-images", type=int, default=100, help="images scored per set and method (0 = all)")
     ap.add_argument("--threads-max", type=int, default=0, help="cap on the thread count (default: all usable CPUs)")
     ap.add_argument("--skip-faithful", action="store_true")
@@ -549,8 +783,10 @@ def main():
     a.data = os.path.abspath(a.data)
     if a.quick:
         a.skip_faithful = True
-    reps = a.reps or (1 if a.quick else 5)
-    e6_reps = a.e6_reps or (1 if a.quick else 3)
+    n = {"reps": a.reps if a.reps > 0 else (1 if a.quick else 5),
+         "launches": a.launches if a.launches > 0 else (1 if a.quick else 3),
+         "e2_launches": a.e2_launches if a.e2_launches > 0 else (1 if a.quick else 2),
+         "e6_reps": a.e6_reps if a.e6_reps > 0 else (1 if a.quick else 3)}
 
     logical, physical = cpu_topology()
     tmax = min(logical, a.threads_max) if a.threads_max > 0 else logical
@@ -560,29 +796,58 @@ def main():
     sweep = thread_sweep(tmax, physical, a.quick, fast_core_count(cores) if hybrid else 0)
     inputs = load_inputs(a)
     sets = image_sets(a)
+    plan6 = throughput_plan(a, sets, tmax)
     r = Runner(a, tmax, physical, cores)
     os.makedirs(r.raw, exist_ok=True)
-    plan = {"experiments": selected, "quick": a.quick, "repetitions": reps, "e6_repetitions": e6_reps,
+    plan = {"layout": LAYOUT, "experiments": selected, "quick": a.quick,
+            "repetitions": n["reps"], "launches": n["launches"], "e2_launches": n["e2_launches"],
+            "e6_repetitions": n["e6_reps"],
             "threads_max": tmax, "logical_cpus": logical, "physical_cores": physical, "thread_sweep": sweep,
             "pinning": None if a.no_pin else {"single image": f"OMP_PROC_BIND=close OMP_PLACES={r.places}",
                                               "image sets (E6, E7)": f"OMP_PROC_BIND=spread,close OMP_PLACES={r.places}",
                                               "sequential binary": f"taskset -c {cores[0][1][0]}" if r.taskset and cores else None},
             "hybrid": hybrid,
             "cores": [{"max_khz": f, "cpus": cpus} for f, cpus in cores],
-            "inputs": inputs, "image_sets": {f"{s}/{m}": len(v) for (s, m), v in sorted(sets.items())}}
-    with open(os.path.join(a.results, "experiment_plan.json"), "w") as f:
-        json.dump(plan, f, indent=1)
+            "inputs": inputs,
+            "inputs_by_experiment": {"E1": [i["id"] for i in first_image(inputs)], "E2": [i["id"] for i in inputs],
+                                     "E3": [i["id"] for i in first_image(inputs)],
+                                     "E4": [i["id"] for i in first_image(inputs)],
+                                     "E5": [i["id"] for i in first_image(inputs)]},
+            "e6_sets": [{"set": s, "n_images": len(imgs), "mean_pixels": round(plan6["pixels"].get(s, 0))}
+                        for s, imgs in plan6["sets"]],
+            "e6_images_cap": a.e6_images if a.e6_images > 0 else None,
+            "e6_scaling_set": ({"set": plan6["scaling"][0], "n_images": len(plan6["scaling"][1])}
+                               if plan6["scaling"] else None),
+            "image_sets": {f"{s}/{m}": len(v) for (s, m), v in sorted(sets.items())}}
+
+    def save_plan():
+        with open(os.path.join(a.results, "experiment_plan.json"), "w") as f:
+            json.dump(plan, f, indent=1)
+    save_plan()
     if hybrid:
         log(f"Hybrid processor: {fast_core_count(cores)} fast and {len(cores) - fast_core_count(cores)} slow core(s); "
             "threads are placed on the fastest cores first")
-    log(f"Experiments {', '.join(selected)}: threads {sweep} (max {tmax}, {physical} physical core(s)), "
-        f"{reps} repetition(s), inputs {', '.join(i['id'] for i in inputs)}")
-    estimate(r, inputs, reps, e6_reps, sweep, tmax, sets, selected)
+    images = []
+    for i in inputs:
+        if i["image"] not in images:
+            images.append(i["image"])
+    log(f"Experiments {', '.join(selected)}: threads {sweep} (max {tmax}, {physical} physical core(s))")
+    log(f"  inputs: {len(inputs)} ({len(images)} image(s) x {len({i['size_class'] for i in inputs})} size class(es): "
+        f"{', '.join(dict.fromkeys(i['size_class'] for i in inputs))})")
+    log(f"  launches per configuration: {n['launches']} (E1, E3, E4, E5), {n['e2_launches']} (E2), {n['e6_reps']} (E6); "
+        f"{n['reps']} evaluation(s) per launch")
+    est = estimate(r, inputs, n, sweep, tmax, plan6, sets, selected)
+    if est:
+        plan["estimated_seconds"] = {k: round(v) for k, v in est.items() if k in selected}
+        save_plan()
 
-    steps = {"E1": lambda: e1(r, inputs, reps), "E2": lambda: e2(r, inputs, reps, sweep),
-             "E3": lambda: e3(r, inputs, reps, tmax), "E4": lambda: e4(r, inputs, reps, tmax),
-             "E5": lambda: e5(r, inputs, tmax), "E6": lambda: e6(r, sets, tmax, e6_reps),
-             "E7": lambda: e7(r, sets, tmax)}
+    steps = {"E1": lambda: e1(r, inputs, n["reps"], n["launches"]),
+             "E2": lambda: e2(r, inputs, n["reps"], sweep, n["e2_launches"]),
+             "E3": lambda: e3(r, inputs, n["reps"], tmax, n["launches"]),
+             "E4": lambda: e4(r, inputs, n["reps"], tmax, n["launches"]),
+             "E5": lambda: e5(r, inputs, tmax, n["launches"]),
+             "E6": lambda: e6(r, plan6, sweep, tmax, n["e6_reps"]),
+             "E7": lambda: e7(r, sets, tmax, inputs)}
     status = {}
     for e in selected:
         log(f"== {e}")
