@@ -9,6 +9,7 @@
 
 #include "ggd.h"
 #include "matlab_compat.h"
+#include "niqe_filter.h"
 #include "parallel.h"
 
 void NiqeModel::load(const std::string& path) {
@@ -57,12 +58,13 @@ void compute_feature(const Mat& block, double* feat, bool faithful) {
     }
 }
 // Patch features of both scales, sequential baseline (and the faithful variant).
-void features_baseline(Mat im, const Mat& window, int mb, int nbk, int bs, bool faithful, Mat& feat) {
+void features_baseline(Mat im, int mb, int nbk, int bs, bool faithful, Mat& feat) {
     for (int scale = 1; scale <= 2; ++scale) {
         Mat sq(im.rows, im.cols);
         for (size_t i = 0; i < im.numel(); ++i) sq.d[i] = im.d[i] * im.d[i];
-        const Mat mu = mc::imfilter(im, window, mc::Boundary::Replicate);
-        const Mat ex2 = mc::imfilter(sq, window, mc::Boundary::Replicate);
+        // local mean of the image and of its square, in MATLAB's order of operations
+        const Mat mu = niqe::filter(im);
+        const Mat ex2 = niqe::filter(sq);
         Mat structdis(im.rows, im.cols), sigma(im.rows, im.cols);
         for (size_t i = 0; i < im.numel(); ++i) {
             sigma.d[i] = std::sqrt(std::fabs(ex2.d[i] - mu.d[i] * mu.d[i]));
@@ -91,9 +93,6 @@ void features_baseline(Mat im, const Mat& window, int mb, int nbk, int bs, bool 
 }
 
 // ---- designed parallel version ------------------------------------------------------
-constexpr int kWin = 7;             // side of the Gaussian window
-constexpr int kHalf = kWin / 2;     // its centre tap
-
 // a(0:nr-1, 0:nc-1), copied in parallel over column ranges.
 Mat crop_top_left(const Mat& a, int nr, int nc, const Config& cfg) {
     Mat o(nr, nc);
@@ -107,58 +106,23 @@ Mat crop_top_left(const Mat& a, int nr, int nc, const Config& cfg) {
 // MSCN coefficients (im - mu) / (sigma + 1), with mu and sigma from the Gaussian window
 // applied to the image and to its square (replicate boundary).
 //
-// Every output pixel depends only on the inputs, so the columns are independent: the loops
-// hand out contiguous ranges of whole columns (uniform work, static partition), each range
-// writes only its own columns and reads im / sq, which no thread modifies. The two filters
-// and the normalization are fused, so mu, E[x^2] and sigma stay in registers instead of
-// three more full-size matrices, and the phase needs two joins instead of four.
-// Taps are accumulated in the order of mc::imfilter (window columns outer, rows inner),
-// which keeps every value identical to the baseline.
-Mat mscn(const Mat& im, const Mat& window, const Config& cfg) {
+// The window is applied as niqe::filter does: sums down the columns, then sums of those
+// along the rows, every sum in the order given by niqe_filter.h. Both passes produce a value
+// from inputs that no thread modifies, so the columns are independent: the loops hand out
+// contiguous ranges of whole columns (uniform work, static partition) and a range writes
+// only its own columns. A thread never splits or reorders a sum, which keeps every value
+// identical to the baseline for any thread count.
+// The filter of the image and the filter of its square are fused in both passes, and the
+// second pass also does the normalization, so the square exists only one column at a time
+// and mu, E[x^2] and sigma stay in registers.
+Mat mscn(const Mat& im, const Config& cfg) {
     const int R = im.rows, C = im.cols;
-    Mat sq(R, C);
-    par_for(cfg, C, Sched{}, [&](long lo, long hi) {
-        for (size_t i = static_cast<size_t>(lo) * R, e = static_cast<size_t>(hi) * R; i < e; ++i) sq.d[i] = im.d[i] * im.d[i];
-    });
+    std::vector<unsigned char> cls;
+    niqe::row_classes(R, cls);
+    Mat tm(R, C), tq(R, C);  // sums down the columns of im and of im^2
+    par_for(cfg, C, Sched{}, [&](long lo, long hi) { niqe::column_sums(im, cls.data(), lo, hi, tm, tq); });
     Mat out(R, C);
-    par_for(cfg, C, Sched{}, [&](long lo, long hi) {
-        const double* acol[kWin];  // the seven source columns of the current output column
-        const double* qcol[kWin];
-        for (long c = lo; c < hi; ++c) {
-            for (int j = 0; j < kWin; ++j) {
-                const size_t cj = static_cast<size_t>(std::min<long>(C - 1, std::max<long>(0, c + j - kHalf)));
-                acol[j] = &im.d[cj * R];
-                qcol[j] = &sq.d[cj * R];
-            }
-            const double* centre = acol[kHalf];
-            double* dst = &out.d[static_cast<size_t>(c) * R];
-            for (int r = 0; r < R; ++r) {
-                double mu = 0, ex2 = 0;
-                if (r >= kHalf && r + kHalf < R) {  // interior rows: no clamping needed
-                    for (int j = 0; j < kWin; ++j) {
-                        const double* h = &window.d[static_cast<size_t>(j) * kWin];
-                        const double* a = acol[j] + (r - kHalf);
-                        const double* q = qcol[j] + (r - kHalf);
-                        for (int i = 0; i < kWin; ++i) {
-                            mu += h[i] * a[i];
-                            ex2 += h[i] * q[i];
-                        }
-                    }
-                } else {
-                    for (int j = 0; j < kWin; ++j) {
-                        const double* h = &window.d[static_cast<size_t>(j) * kWin];
-                        for (int i = 0; i < kWin; ++i) {
-                            const int ri = std::min(R - 1, std::max(0, r + i - kHalf));
-                            mu += h[i] * acol[j][ri];
-                            ex2 += h[i] * qcol[j][ri];
-                        }
-                    }
-                }
-                const double sigma = std::sqrt(std::fabs(ex2 - mu * mu));
-                dst[r] = (centre[r] - mu) / (sigma + 1);
-            }
-        }
-    });
+    par_for(cfg, C, Sched{}, [&](long lo, long hi) { niqe::normalize(im, tm, tq, lo, hi, out); });
     return out;
 }
 
@@ -199,7 +163,7 @@ void block_feature(const Mat& structdis, int r0, int c0, int b, double* blk, dou
 
 // Patch features of both scales, parallel. Bit-identical to features_baseline for every
 // thread count and schedule: no sum is split or reordered anywhere.
-void features_designed(const Mat& gray, const Mat& window, int mb, int nbk, int bs, Mat& feat, const Config& cfg) {
+void features_designed(const Mat& gray, int mb, int nbk, int bs, Mat& feat, const Config& cfg) {
     // The second scale needs only the cropped input, not any first-scale result, so both
     // images exist before the scales start and the scales can run side by side.
     Mat im[2];
@@ -207,7 +171,7 @@ void features_designed(const Mat& gray, const Mat& window, int mb, int nbk, int 
     im[1] = mc::imresize_scale(im[0], 0.5, cfg);
     const long nblocks = static_cast<long>(mb) * nbk;
     par_outer(cfg, 2, [&](int s) {
-        const Mat structdis = mscn(im[s], window, cfg);
+        const Mat structdis = mscn(im[s], cfg);
         const int b = bs / (s + 1);
         // Blocks are independent (no loop-carried dependence). Their cost is nearly uniform,
         // so a static partition is the default; the schedule is a switch to measure it.
@@ -237,20 +201,29 @@ PI_NOINLINE double m7_niqe(const Mat& gray, const NiqeModel& model, const Config
     const int mb = gray.rows / bs, nbk = gray.cols / bs;
     if (mb == 0 || nbk == 0) return std::nan("");
 
-    Mat window = mc::fspecial_gaussian(7, 7.0 / 6.0);
-    double total = 0;
-    for (int c = 0; c < 7; ++c) {
-        double cs = 0;
-        for (int r = 0; r < 7; ++r) cs += window(r, c);
-        total += cs;
+    // The filter order is verified against MATLAB for the heights that occur in the test sets;
+    // say so once when an image is taller (see niqe_filter.h).
+    {
+        std::vector<unsigned char> cls;
+        static bool warned = false;
+        if (!niqe::row_classes(mb * bs, cls) || !niqe::row_classes(mb * bs / 2, cls)) {
+#pragma omp critical(pi_niqe_warning)
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr,
+                             "warning: NIQE filters %d rows; the order of operations of MATLAB's imfilter is verified up to "
+                             "3024 rows, so NIQE of this image may differ from MATLAB in the last digits or, with large flat "
+                             "areas, more\n",
+                             mb * bs);
+            }
+        }
     }
-    for (double& v : window.d) v /= total;
 
     const int nblocks = mb * nbk;
     Mat feat(nblocks, 2 * kFeat);
     // the faithful variant exists only as a sequential reference
-    if (cfg.designed() && !faithful) features_designed(gray, window, mb, nbk, bs, feat, cfg);
-    else features_baseline(mc::crop(gray, 0, 0, mb * bs, nbk * bs), window, mb, nbk, bs, faithful, feat);
+    if (cfg.designed() && !faithful) features_designed(gray, mb, nbk, bs, feat, cfg);
+    else features_baseline(mc::crop(gray, 0, 0, mb * bs, nbk * bs), mb, nbk, bs, faithful, feat);
 
     // optional: dump the patch features for validation (PI_DEBUG_NIQE=<file>)
     if (const char* dbg = std::getenv("PI_DEBUG_NIQE")) {
