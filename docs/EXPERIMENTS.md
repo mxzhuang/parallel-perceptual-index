@@ -269,7 +269,9 @@ exact .5 ties up where MATLAB (and `pi_eval`) round down, and in flat image area
 of the official code depends on how `imfilter` rounds, which differs between MATLAB and
 Octave; `pi_eval` follows MATLAB's order of operations. A mismatch reported by this hook on
 an image with clipped, flat areas is therefore not by itself a defect of the C++ code. Ma
-and the forest outputs are identical to MATLAB.
+and the forest outputs are identical to MATLAB on the seven test images. On a sample of 240
+dataset images Ma is identical on 239; the exception, Set5 SRGAN woman, takes the other branch
+at one split of a tree in forest 1.
 
 **Checks over the whole campaign** (always on, written by `tools/summarize_results.py`).
 `pi_consistency.csv`: every image must get one PI value in all runs, whatever the version,

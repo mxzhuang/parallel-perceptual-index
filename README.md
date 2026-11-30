@@ -6,7 +6,7 @@ Fast, multi-core C++ implementation of the **Perceptual Index (PI)**, the no-ref
 PI = ((10 − Ma) + NIQE) / 2      # lower is better
 ```
 
-- **Accurate.** Matches the official MATLAB code: Ma is bit-identical, and PI differs by less than 1e-4.
+- **Accurate.** Matches the official MATLAB code (R2026b): on the seven test images Ma is bit-identical and PI agrees within 1e-12; over 1,037 dataset images NIQE differs by at most 1.4e-11, and on a 240-image sample PI differs by at most 2.1e-5.
 - **Fast.** A sequential baseline that removes the redundant work of the official code, and OpenMP versions that use every core, inside an image and across the images of a test set.
 - **Reproducible.** The parallel versions return the same bits for any thread count and schedule.
 - **Dependency-free.** C++17 and OpenMP only: no BLAS, FFTW or OpenCV. An optional CUDA extension lives in [`cuda/`](cuda/README.md).
