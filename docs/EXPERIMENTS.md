@@ -250,24 +250,26 @@ busy (utilization above 5% or any compute process). pyiqa uses its own MATLAB-co
 is close to, not identical with, the value of `pi_eval`.
 
 **Official-code reference on dataset images** (`--with-reference [N]`, off by default).
-`make check` compares the sequential baseline with outputs of the official MATLAB code on
-seven calibration images. This hook does the same on the first N images (default 2) of Set5,
-Set14 and BSD100: `tools/reference_check.py` prepares the official code under GNU Octave
-(`reference/setup_octave.sh`, inside the data directory), converts the images as the PIRM
-evaluation script does (Y channel, 4-pixel border removed), runs `reference/run_reference.m`
-and `pi_eval_seq --dump` on the same files, and compares them with `tests/compare.py`. An
-image passes when its PI differs from the official code by at most 1e-4. The hook needs
-`octave` with the image and signal packages and `mkoctfile`; without them it is skipped and
-the summary says why. The official code takes two to three minutes per image under Octave.
-`reference/octave_reference.txt` and `models/` are never written.
+`make check` compares the sequential baseline with outputs of the official code run in
+MATLAB R2026b on seven calibration images (`reference/matlab_reference.txt`; the earlier GNU
+Octave 8.4 values stay in `reference/octave_reference.txt`). This hook does the same on the
+first N images (default 2) of Set5, Set14 and BSD100: `tools/reference_check.py` prepares
+the official code under GNU Octave (`reference/setup_octave.sh`, inside the data directory),
+converts the images as the PIRM evaluation script does (Y channel, 4-pixel border removed),
+runs `reference/run_reference.m` and `pi_eval_seq --dump` on the same files, and compares
+them with `tests/compare.py`. An image passes when its PI differs from the official code by
+at most 1e-4. The hook needs `octave` with the image and signal packages and `mkoctfile`;
+without them it is skipped and the summary says why. The official code takes two to three
+minutes per image under Octave. `reference/octave_reference.txt` and `models/` are never
+written.
 
 Known limit of this hook: GNU Octave is not a bit-exact stand-in for MATLAB here. A run of
 the official code under MATLAB R2026b showed two differences. Octave's `rgb2ycbcr` rounds
 exact .5 ties up where MATLAB (and `pi_eval`) round down, and in flat image areas the NIQE
-of the official code depends on how `imfilter` happens to round, which differs between
-MATLAB, Octave and `pi_eval`. A mismatch reported by this hook on an image with clipped,
-flat areas is therefore not by itself a defect of the C++ code. Ma and the forest outputs
-are identical to MATLAB.
+of the official code depends on how `imfilter` rounds, which differs between MATLAB and
+Octave; `pi_eval` follows MATLAB's order of operations. A mismatch reported by this hook on
+an image with clipped, flat areas is therefore not by itself a defect of the C++ code. Ma
+and the forest outputs are identical to MATLAB.
 
 **Checks over the whole campaign** (always on, written by `tools/summarize_results.py`).
 `pi_consistency.csv`: every image must get one PI value in all runs, whatever the version,

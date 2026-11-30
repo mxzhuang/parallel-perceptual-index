@@ -356,7 +356,7 @@ else
     check_cmd() {
       make tests/test_ggd && ./tests/test_ggd &&
         ./pi_eval_seq --dump tests/cpp_dump.txt tests/images/*_y.png > /dev/null &&
-        python3 tests/compare.py reference/octave_reference.txt tests/cpp_dump.txt &&
+        python3 tests/compare.py reference/matlab_reference.txt tests/cpp_dump.txt &&
         python3 tests/check_parallel.py --quick --threads 1,2
     }
     kind="reduced check (--quick)"

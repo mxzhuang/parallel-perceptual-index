@@ -60,7 +60,7 @@ test: pi_eval
 check: pi_eval pi_eval_seq tests/test_ggd
 	./tests/test_ggd
 	./pi_eval_seq --dump tests/cpp_dump.txt tests/images/*_y.png > /dev/null
-	python3 tests/compare.py reference/octave_reference.txt tests/cpp_dump.txt
+	python3 tests/compare.py reference/matlab_reference.txt tests/cpp_dump.txt
 	python3 tests/check_preprocessing.py
 	python3 tests/check_invalid.py
 	python3 tests/check_parallel.py
