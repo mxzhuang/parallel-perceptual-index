@@ -125,6 +125,11 @@ void MaModel::load(const std::string& path) {
     std::fclose(f);
 }
 
+// Ma = [1 s1 s2 s3] * linear. MATLAB (R2026b) evaluates this product as the sum of two pairs,
+// (t1 + t2) + (t3 + t4), not from left to right; the two orders differ by one unit in the
+// last place on about a quarter of the images, so the pairs are kept to match Ma bit for bit.
 double MaModel::score(const double s[3]) const {
-    return linear[0] * 1.0 + linear[1] * s[0] + linear[2] * s[1] + linear[3] * s[2];
+    const double first = linear[0] * 1.0 + linear[1] * s[0];
+    const double second = linear[2] * s[1] + linear[3] * s[2];
+    return first + second;
 }
