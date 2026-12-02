@@ -390,22 +390,31 @@ int main(int argc, char** argv) {
         {
             std::unique_ptr<Prefetcher> prefetch;
             if (o.prefetch) prefetch.reset(new Prefetcher(o, o.image_workers));
-            // Image level: one worker per image in flight. dynamic,1 hands out images in
-            // increasing order, which the prefetcher relies on, and balances images of
-            // different sizes. Each result goes to its own slot, so workers share no state.
-            #pragma omp parallel for num_threads(o.image_workers) schedule(dynamic, 1) if (o.image_workers > 1)
-            for (long i = 0; i < static_cast<long>(n); ++i) {
+            auto one_image = [&](long i) {
                 Loaded l = prefetch ? prefetch->take(i) : load_one(o.images[i], o);
                 io_seconds[i] = l.seconds;
                 ImageResult& r = results[i];
                 if (!l.error.empty()) {
                     r.valid = false;
                     r.error = l.error;
-                    continue;
+                    return;
                 }
                 Config cfg = o.cfg;
                 cfg.image_index = static_cast<int>(i);
                 evaluate_image(l.gray, ma_model, niqe_model, cfg, forests_per_image, r);
+            };
+            if (o.image_workers > 1) {
+                // Image level: one worker per image in flight. dynamic,1 hands out images in
+                // increasing order, which the prefetcher relies on, and balances images of
+                // different sizes. Each result goes to its own slot, so workers share no state.
+                #pragma omp parallel for num_threads(o.image_workers) schedule(dynamic, 1)
+                for (long i = 0; i < static_cast<long>(n); ++i) one_image(i);
+            } else {
+                // One worker: a plain loop, with no parallel region around it. A region with an
+                // if clause that is false still counts as a nesting level, and the runtime then
+                // creates the threads of every loop inside the image anew instead of reusing
+                // its pool.
+                for (long i = 0; i < static_cast<long>(n); ++i) one_image(i);
             }
         }
         double batch_forest_seconds = 0;
