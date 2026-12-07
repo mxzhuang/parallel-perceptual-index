@@ -220,8 +220,9 @@ choice. This part runs first, so an interrupted campaign still has it.
 **E6, strategy matrix on complete sets.** At the maximum thread count, over the complete x4
 bicubic set of every test set that is present with at least two images (DIV2K validation,
 PIRM validation and test, Set5, Set14, BSD100, Urban100, in this order): one image per
-thread, all threads inside one image (`intra`, `graph`), hybrids with T/2, T/4 and T/8
-images at a time, each with and without `--prefetch`; and `--rf-order image` against `tree`.
+thread, all threads inside one image (`intra`, `graph`), hybrids with T/2, T/4, T/8 and T/16
+images at a time and either version inside an image (`intra`, `graph`), each with and without
+`--prefetch`; and `--rf-order image` against `tree`.
 Images per second and peak memory are reported per set. A set with fewer images than
 threads (Set5, Set14) cannot keep every worker busy; its numbers show that.
 

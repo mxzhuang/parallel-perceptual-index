@@ -515,12 +515,12 @@ def e5(r, inputs, tmax, launches):
                           base_labels(inp, mode, t, k), extra_files=[trace])
 
 
-def hybrid_workers(t):
-    """Image workers of the hybrid strategies at T threads: [(rule, K)] for K = T/2, T/4 and T/8,
-    each kept only when it gives at least 2 workers with at least 2 threads per image.
-    Every image gets floor(T / K) threads, so K * floor(T / K) threads are busy."""
+def hybrid_workers(t, divisors=(2, 4, 8)):
+    """Image workers of the hybrid strategies at T threads: [(rule, K)] for K = T/2, T/4 and T/8
+    (or the given divisors), each kept only when it gives at least 2 workers with at least 2
+    threads per image. Every image gets floor(T / K) threads, so K * floor(T / K) threads are busy."""
     out = []
-    for d in (2, 4, 8):
+    for d in divisors:
         k = t // d
         if k >= 2 and t // k >= 2 and k not in [x[1] for x in out]:
             out.append((f"T/{d}", k))
@@ -535,7 +535,10 @@ def matrix_runs(tmax, quick):
                 ("per_image", "intra", tmax, 0, "tree", "T")]
     configs = [("per_image", "intra", tmax, "T")]                              # (a) one image per thread
     configs += [("in_image", "intra", 1, "1"), ("in_image", "graph", 1, "1")]  # (b) all threads in one image
-    configs += [("hybrid", "intra", k, rule) for rule, k in hybrid_workers(tmax)]  # (c) K images, T / K threads each
+    # (c) K images, T / K threads each, with either version inside an image: the task graph
+    # pays off as the threads per image grow, so it is measured up to T/16 workers
+    configs += [("hybrid", mode, k, rule) for rule, k in hybrid_workers(tmax, (2, 4, 8, 16))
+                for mode in ("intra", "graph")]
     runs = [(s, m, k, p, "image", rule) for (s, m, k, rule) in configs for p in (0, 1)]
     return runs + [("per_image", "intra", tmax, 0, "tree", "T"), ("in_image", "intra", 1, 0, "tree", "1")]
 
